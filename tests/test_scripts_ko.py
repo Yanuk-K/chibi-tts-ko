@@ -373,6 +373,14 @@ def test_docs_recommend_official_amd_rocm10_2_gfx1151_wheels():
         assert token in docs, token
 
 
+def test_data_extra_installs_the_huggingface_downloader_dependencies():
+    import tomllib
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    data = project["project"]["optional-dependencies"]["data"]
+    assert any(requirement.lower().startswith("huggingface-hub") for requirement in data)
+    assert any(requirement.lower().startswith("pyarrow") for requirement in data)
+
+
 def test_ci_workflow_yaml_is_valid_and_runs_required_checks():
     workflow_path = ROOT / ".github" / "workflows" / "ci.yml"
     workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
