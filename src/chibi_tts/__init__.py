@@ -1,4 +1,4 @@
-"""chibi-tts: a small Japanese speech synthesizer. ``load`` and ``speak`` are those of ``chibi_tts.infer``."""
+"""chibi-tts-ko: a small Korean speech synthesizer. ``load`` and ``speak`` are those of ``chibi_tts.infer``."""
 import importlib
 
 __all__ = ["load", "speak"]

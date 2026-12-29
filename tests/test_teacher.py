@@ -1,4 +1,7 @@
-"""The teacher and its check, with a stand-in for speech.cpp and irodori-cpu."""
+"""The Korean teacher abstraction, its command/HTTP adapters, and the CTC check."""
+import base64
+import io
+import json
 import os
 from pathlib import Path
 import stat
@@ -7,140 +10,258 @@ import tempfile
 import textwrap
 import unittest
 from unittest.mock import patch
+
 import numpy as np
+import soundfile as sf
+
+from chibi_tts.prepare.align import BaseRecognizer
 from chibi_tts.prepare.dataset import read_jsonl, teacher_jobs
-from conftest import Reader
+from chibi_tts.prepare import teacher as teacher_module
+from chibi_tts.prepare.teacher import (CustomCommandTeacher, EdgeTeacher, HttpTeacher, compare, create_teacher,
+                                       hear, judge, make_voice, speak, check)
+from chibi_tts.text import KoreanReader, layer1
 
 
-# Both commands: each writes its arguments to <name>.args beside itself.
-FAKE_SPEECH = textwrap.dedent('''\
+FAKE_TTS = textwrap.dedent('''\
     #!{python}
-    import base64, json, sys
+    import json, os, sys, numpy as np, soundfile as sf
     from pathlib import Path
-    import numpy as np
     Path(sys.argv[0] + ".args").write_text(json.dumps(sys.argv[1:]))
-    if sys.argv[1] == "voice":
-        open(sys.argv[-1], "wb").write(b"voice")
-        sys.exit(0)
-    if sys.argv[1] == "pull":
-        print("/models/" + sys.argv[2] + ".gguf")
-        sys.exit(0)
-    model = sys.argv[2]
+    Path(sys.argv[0] + ".env").write_text(json.dumps(dict(os.environ)))
+    output = Path(sys.argv[2])
     rate = 48000
-    print(json.dumps({{"type": "ready", "model": {{"sample_rate": rate}}}}), flush=True)
-    for line in sys.stdin:
-        message = json.loads(line)
-        if message["type"] == "synthesize":
-            wave = (0.5 * np.sin(np.arange(rate // 2) * 2 * np.pi * 200 / rate) * 32767).astype("<i2").tobytes()
-            for seq, part in enumerate((wave[:rate // 2], wave[rate // 2:])):
-                print(json.dumps({{"type": "chunk", "id": message["id"], "seq": seq, "pcm": base64.b64encode(part).decode()}}), flush=True)
-            print(json.dumps({{"type": "end", "id": message["id"], "seed": message["seed"], "stop": "complete"}}), flush=True)
+    wave = 0.5 * np.sin(np.arange(rate // 2) * 2 * np.pi * 200 / rate)
+    sf.write(output, wave, rate)
 ''')
 
 
 class CheckTests(unittest.TestCase):
     def test_missing_phonemes_in_a_row_fail_a_clip_that_the_error_rate_would_pass(self):
-        from chibi_tts.prepare.teacher import compare, judge
-        from chibi_tts.text import reading as read_phonemes
-        reader = Reader()
-
-        def reading(text):
-            return read_phonemes(reader, text)
-
-        def judge_text(text, heard):
-            return judge(reader, text, heard)
-        truth = reading("靴下、片方だけ湿ってる。")
+        reader = KoreanReader()
+        text = "신발 한 짝만 젖었어요."
+        truth = [s for s in layer1(text)[0] if s.startswith(("L_", "V_", "T_"))]
         self.assertEqual(compare(truth, truth), (0.0, 0))
-        dropped = truth[2:]                                   # the teacher said 「つした、…」
+        dropped = truth[2:]
         per, missing = compare(truth, dropped)
         self.assertLess(per, 0.15)
         self.assertEqual(missing, 2)
-        self.assertFalse(judge_text("靴下、片方だけ湿ってる。", dropped)["ok"])
-        # One phoneme lost here and there is what the recogniser itself does to a clean clip.
+        self.assertFalse(judge(reader, text, dropped)["ok"])
         scattered = truth[:3] + truth[4:10] + truth[11:]
         self.assertEqual(compare(truth, scattered)[1], 1)
-        self.assertTrue(judge_text("靴下、片方だけ湿ってる。", scattered)["ok"])
-        self.assertFalse(judge_text("靴下、片方だけ湿ってる。", reading("今日は晴れです。"))["ok"])
+        self.assertTrue(judge(reader, text, scattered)["ok"])
+        other = [s for s in layer1("오늘은 맑은 날씨입니다.")[0] if s.startswith(("L_", "V_", "T_"))]
+        self.assertFalse(judge(reader, text, other)["ok"])
 
     def test_the_recogniser_is_heard_by_greedy_decoding(self):
-        from chibi_tts.prepare.teacher import hear
-
         class Recognizer:
-            blank, vocabulary = 0, {"<pad>": 0, "k": 1, "U": 2, "a": 3, "|": 4}
+            blank, labels = 0, ("<pad>", "L_ㄱ", "V_ㅏ", "<sil>")
 
             def log_probs(self, wave, rate):
-                path = [0, 1, 1, 0, 2, 4, 3, 3, 0, 3]             # k k _ U | a a _ a
-                return np.eye(5)[path]
-        self.assertEqual(hear(Recognizer(), None, 16000), ["k", "u", "a", "a"])
+                path = [0, 1, 1, 0, 2, 3, 2, 2, 0, 0]
+                return np.eye(4)[path]
+        self.assertEqual(hear(Recognizer(), None, 16000), ["L_ㄱ", "V_ㅏ", "<sil>", "V_ㅏ"])
 
 
-class WorkerTests(unittest.TestCase):
+class CommandTeacherTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
-        self.bin = self.root / "bin"
-        self.bin.mkdir()
-        for name in ("speech", "irodori-cpu"):
-            command = self.bin / name
-            command.write_text(FAKE_SPEECH.format(python=sys.executable))
-            command.chmod(command.stat().st_mode | stat.S_IEXEC)
-        patcher = patch.dict(os.environ, {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}"})
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.addCleanup(self.directory.cleanup)
+        self.script = self.root / "fake_tts.py"
+        self.script.write_text(FAKE_TTS.format(python=sys.executable))
+        self.script.chmod(self.script.stat().st_mode | stat.S_IEXEC)
+        self.cmd = f"{sys.executable} {self.script} {{text}} {{output}}"
 
-    def test_the_teacher_speaks_every_clip_once(self):
-        import soundfile as sf
-        from chibi_tts.prepare import teacher
-        jobs = teacher_jobs([{"text_id": f"t{n}", "text": "文。", "split": "train"} for n in range(3)], ["v"])
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_the_command_teacher_speaks_every_clip_once_at_24k(self):
+        jobs = teacher_jobs([{"text_id": f"t{n}", "text": "안녕하세요.", "split": "train"} for n in range(3)], ["sunhi"])
         folder = self.root / "teacher"
-        manifest = teacher.speak(jobs[:2], {"v": self.root / "v.gguf"}, folder, log=lambda _: None)
-        teacher.speak(jobs, {"v": self.root / "v.gguf"}, folder, log=lambda _: None)        # continues: only the third is new
+        teacher = CustomCommandTeacher(self.cmd, name="custom")
+        voice = teacher.make_voice([self.root / "ref.wav"], self.root / "voices" / "sunhi")
+        self.assertEqual(json.loads(voice.read_text())["engine"], "command")
+        manifest = speak(jobs[:2], {"sunhi": voice}, folder, teacher, log=lambda _: None)
+        speak(jobs, {"sunhi": voice}, folder, teacher, log=lambda _: None)
         rows = read_jsonl(manifest)
-        self.assertEqual([row["id"] for row in rows], ["t0_v", "t1_v", "t2_v"])
+        self.assertEqual([row["id"] for row in rows], ["t0_sunhi", "t1_sunhi", "t2_sunhi"])
         wave, rate = sf.read(folder / rows[0]["audio"])
-        self.assertEqual((rate, len(wave)), (24000, 12000))                 # two chunks of 0.25 s at 48 kHz, made 24 kHz
-        self.assertAlmostEqual(float(np.abs(wave).max()), teacher.PEAK, places=3)
-        self.assertEqual(sf.info(folder / "wav48" / "t0_v.wav").samplerate, 48000)
+        self.assertEqual((rate, len(wave)), (24000, 12000))
+        self.assertAlmostEqual(float(np.abs(wave).max()), teacher_module.PEAK, places=3)
+        self.assertEqual(rows[0]["teacher_model"], "custom:command")
+        self.assertEqual(rows[0]["stop"], "complete")
 
-    def test_a_worker_closed_in_the_middle_of_its_answers_stops(self):
-        import threading
-        from chibi_tts.prepare import teacher
-        worker = teacher.Worker([str(self.bin / "speech"), "worker", "model"])
-        for n in range(8):                  # more audio than a pipe holds, none of it read, as after Ctrl-C
-            worker._send({"type": "synthesize", "id": str(n), "text": "文。", "voice": "v", "seed": n})
-        worker.process.stdin.flush()
-        closing = threading.Thread(target=worker.close, daemon=True)
-        closing.start()
-        closing.join(30)
-        self.assertFalse(closing.is_alive())
-        self.assertEqual(worker.process.returncode, 0)
+    def test_command_placeholders_and_environment_reach_the_teacher(self):
+        output = self.root / "out.wav"
+        voice = self.root / "voice.json"
+        voice.write_text(json.dumps({"engine": "command", "references": [str(self.root / "ref.wav")]}))
+        teacher = CustomCommandTeacher(self.cmd, name="custom")
+        teacher.speak_one("안녕하세요.", voice, output, seed=7, voice_id="sunhi")
+        self.assertTrue(output.exists())
+        env = json.loads(Path(str(self.script) + ".env").read_text())
+        self.assertEqual(env["CHIBI_TTS_LANGUAGE"], "ko")
+        self.assertEqual(env["CHIBI_TTS_VOICE_ID"], "sunhi")
+        self.assertEqual(env["CHIBI_TTS_SEED"], "7")
+        self.assertTrue(env["CHIBI_TTS_TEXT"] == "안녕하세요.")
+        self.assertEqual(json.loads(Path(str(self.script) + ".args").read_text())[:2], ["안녕하세요.", str(output.resolve())])
 
-    def test_a_voice_file_is_made_from_the_recording(self):
-        from chibi_tts.prepare import teacher
-        teacher.make_voice([self.root / "me.wav"], self.root / "voices" / "me.gguf")
-        self.assertEqual((self.root / "voices" / "me.gguf").read_bytes(), b"voice")
-
-    def test_the_cpu_teacher_runs_the_model_it_fetches_and_its_clips_say_which_teacher_made_them(self):
-        import json
-        from chibi_tts.prepare import teacher
-        jobs = teacher_jobs([{"text_id": f"t{n}", "text": "文。", "split": "train"} for n in range(2)], ["v"])
+    def test_traversal_text_ids_stay_inside_the_teacher_output_folder(self):
+        absolute = str(self.root / "outside" / "evil")
+        jobs = teacher_jobs([
+            {"text_id": absolute, "text": "안녕하세요.", "split": "train"},
+            {"text_id": "../../escape", "text": "반갑습니다.", "split": "train"},
+        ], ["sunhi"])
         folder = self.root / "teacher"
-        teacher.speak(jobs[:1], {"v": self.root / "v.gguf"}, folder, log=lambda _: None)
-        teacher.speak(jobs, {"v": self.root / "v.gguf"}, folder, log=lambda _: None, teacher="irodori-cpu", threads=2,
-                      precision="int8")
-        arguments = json.loads((self.bin / "irodori-cpu.args").read_text())
-        self.assertEqual(arguments[:2], ["worker", f"/models/{teacher.CPU_TEACHER}.gguf"])
-        self.assertIn(f"v={self.root / 'v.gguf'}", arguments)
-        self.assertEqual(arguments[arguments.index("--threads") + 1], "2")
-        self.assertEqual(arguments[arguments.index("--precision") + 1], "int8")
-        first, second = read_jsonl(folder / "manifest.jsonl")
-        self.assertNotEqual(first["teacher_model"], second["teacher_model"])
-        self.assertIn("int8", second["teacher_model"])
+        teacher = CustomCommandTeacher(self.cmd, name="custom")
+        voice = teacher.make_voice([], self.root / "voices" / "sunhi", voice_id="sunhi")
+        manifest = speak(jobs, {"sunhi": voice}, folder, teacher, log=lambda _: None)
+        rows = read_jsonl(manifest)
+        self.assertEqual([row["id"] for row in rows], [job["id"] for job in jobs])
+        self.assertEqual([row["text_id"] for row in rows], [absolute, "../../escape"])
+        self.assertEqual(len(list((folder / "wav24").glob("*.wav"))), 2)
+        self.assertEqual(len(list((folder / "raw").glob("*.raw.wav"))), 2)
+        for row in rows:
+            audio = Path(row["audio"])
+            self.assertFalse(audio.is_absolute())
+            self.assertNotIn("..", audio.parts)
+            resolved = (folder / audio).resolve()
+            self.assertTrue(resolved.is_file())
+            self.assertEqual(resolved.parent, (folder / "wav24").resolve())
+            self.assertTrue(resolved.is_relative_to(folder.resolve()))
+        self.assertFalse((self.root / "outside").exists())
+        self.assertFalse((self.root / "escape_sunhi.wav").exists())
 
-    def test_the_cpu_teacher_makes_its_voice_file_from_the_model_it_runs_without_speech_cpp(self):
-        import json
-        from chibi_tts.prepare import teacher
-        (self.bin / "speech").unlink()
-        teacher.make_voice([self.root / "me.wav"], self.root / "voices" / "me.gguf", "irodori-cpu")
-        self.assertEqual(json.loads((self.bin / "irodori-cpu.args").read_text())[:3], ["voice", "--model", teacher.CPU_TEACHER])
+    def test_custom_command_never_uses_a_shell_and_substitutes_placeholders_once(self):
+        script = self.root / "argv_tts.py"
+        argv_path = self.root / "argv.json"
+        marker = self.root / "pwned.txt"
+        script.write_text(textwrap.dedent(f'''\
+            import json, sys
+            from pathlib import Path
+            import numpy as np, soundfile as sf
+            argv = sys.argv[1:]
+            Path({str(argv_path)!r}).write_text(json.dumps(argv, ensure_ascii=False))
+            output = Path(argv[argv.index("--output") + 1])
+            sf.write(output, np.zeros(2400, dtype=np.float32), 48000)
+        '''))
+        template = f"{sys.executable} {script} --text {{text}} --seed {{seed}} --output {{output}} --reference {{reference}}"
+        teacher = CustomCommandTeacher(template, name="custom")
+        voice = teacher.make_voice([], self.root / "voices" / "argv", voice_id="sunhi")
+        text = "$HOME $(touch " + str(marker) + ") `echo pwned` {seed} {output}"
+        output = self.root / "argv-out.wav"
+        teacher.speak_one(text, voice, output, seed=7, voice_id="sunhi")
+        argv = json.loads(argv_path.read_text(encoding="utf-8"))
+        self.assertEqual(argv, ["--text", text, "--seed", "7", "--output", str(output.resolve())])
+        self.assertIn("$HOME", argv[1])
+        self.assertIn("$(touch ", argv[1])
+        self.assertIn("`echo pwned`", argv[1])
+        self.assertIn("{seed}", argv[1])
+        self.assertIn("{output}", argv[1])
+        self.assertFalse(marker.exists())
+
+        reference = self.root / "reference $HOME (voice).wav"
+        referenced = teacher.make_voice([reference], self.root / "voices" / "referenced", voice_id="sunhi")
+        second = self.root / "argv-ref.wav"
+        teacher.speak_one("참조.", referenced, second, seed=9, voice_id="sunhi")
+        argv = json.loads(argv_path.read_text(encoding="utf-8"))
+        index = argv.index("--reference")
+        self.assertEqual(argv[index + 1], str(reference.resolve()))
+        self.assertEqual(argv[argv.index("--text") + 1], "참조.")
+        self.assertEqual(argv[argv.index("--seed") + 1], "9")
+
+    def test_preset_teachers_require_a_command_argument(self):
+        with self.assertRaisesRegex(ValueError, "--teacher-cmd"):
+            create_teacher("qwen3-tts")
+        with self.assertRaisesRegex(ValueError, "--teacher-cmd"):
+            create_teacher("cosyvoice")
+        with self.assertRaisesRegex(ValueError, "--teacher-cmd"):
+            create_teacher("f5-tts")
+        teacher = create_teacher("custom", cmd=self.cmd)
+        self.assertIsInstance(teacher, CustomCommandTeacher)
+
+    def test_http_teacher_posts_json_and_writes_audio(self):
+        buffer = io.BytesIO()
+        sf.write(buffer, 0.1 * np.sin(np.arange(2400) / 10), 24000, format="WAV")
+        audio = buffer.getvalue()
+
+        class Response:
+            headers = {"Content-Type": "audio/wav"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def read(self):
+                return audio
+
+        seen = {}
+
+        def fake_urlopen(request, timeout=None):
+            seen["url"] = request.full_url
+            seen["body"] = json.loads(request.data.decode())
+            return Response()
+
+        teacher = HttpTeacher("http://127.0.0.1:9000/tts")
+        voice = teacher.make_voice([self.root / "ref.wav"], self.root / "voices" / "me")
+        with patch.object(teacher_module.urllib.request, "urlopen", fake_urlopen):
+            out = self.root / "http.wav"
+            teacher.speak_one("안녕하세요.", voice, out, seed=3, voice_id="me")
+        self.assertEqual(seen["url"], "http://127.0.0.1:9000/tts")
+        self.assertEqual(seen["body"]["text"], "안녕하세요.")
+        self.assertEqual(seen["body"]["language"], "ko")
+        self.assertEqual(out.read_bytes(), audio)
+
+    def test_edge_teacher_maps_voice_names_without_needing_a_clone(self):
+        teacher = EdgeTeacher()
+        voice = teacher.make_voice([], self.root / "edge" / "sunhi", voice_id="sunhi")
+        self.assertIn("ko-KR-SunHiNeural", teacher.describe(voice))
+        voice = teacher.make_voice([], self.root / "edge" / "injoon", voice_id="injoon")
+        self.assertIn("ko-KR-InJoonNeural", teacher.describe(voice))
+        custom = EdgeTeacher(voice="ko-KR-HyunsuMultilingualNeural")
+        voice = custom.make_voice([], self.root / "edge" / "custom", voice_id="anything")
+        self.assertIn("Hyunsu", custom.describe(voice))
+
+
+class RecordingRecognizer(BaseRecognizer):
+    blank = 0
+    labels = tuple(f"L{i}" for i in range(8))
+
+    def __init__(self, mapping, onsets, frames):
+        import numpy as np
+        self.mapping = mapping
+        self.jar = np.full((frames, len(self.labels)), np.log(0.01 / len(mapping)), dtype=np.float32)
+        self.jar[:, 0] = np.log(0.99)
+        for label, frame in enumerate(onsets, start=1):
+            self.jar[frame] = np.log(0.01 / len(mapping))
+            self.jar[frame, label] = np.log(0.99)
+
+    def labels_for(self, symbol):
+        return self.mapping[symbol]
+
+    def log_probs(self, wave, sample_rate):
+        return self.jar
+
+
+class ClipCheckTests(unittest.TestCase):
+    def test_check_verifies_a_clip_by_forced_alignment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rate = 24000
+            time = np.arange(rate) / rate
+            wave = 0.2 * np.sin(2 * np.pi * 200 * time)
+            audio = root / "wav24" / "a.wav"
+            audio.parent.mkdir(parents=True)
+            sf.write(audio, wave, rate)
+            manifest = root / "manifest.jsonl"
+            manifest.write_text(json.dumps({"id": "a", "text": "가노.", "audio": "wav24/a.wav"}, ensure_ascii=False) + "\n")
+            symbols = layer1("가노.")[0]
+            phones = [s for s in symbols if s.startswith(("L_", "V_", "T_"))]
+            mapping = {phone: [i + 1] for i, phone in enumerate(dict.fromkeys(phones))}
+            frames = 100
+            recognizer = RecordingRecognizer(mapping, [10, 18, 26, 34], frames)
+            output = check(manifest, root / "check.jsonl", recognizer, log=lambda _: None)
+            rows = read_jsonl(output)
+            self.assertEqual(len(rows), 1)
+            self.assertTrue(rows[0]["ok"])
+            self.assertIn("qc", rows[0])

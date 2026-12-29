@@ -13,9 +13,9 @@ import subprocess
 
 from .text import identity as input_identity
 
-FORMAT = 1
-MODEL = "chibi-tts"
-REPOSITORY = "https://github.com/simulacra-inc/chibi-tts"
+FORMAT = 2
+MODEL = "chibi-tts-ko"
+REPOSITORY = "https://github.com/Yanuk-K/chibi-tts-ko"
 IDENTITY = ("name", "version", "license", "source", "data")
 
 
@@ -102,8 +102,8 @@ class Config:
     def acoustic_config(self):
         """The settings that determine stored waveforms, mels and prosody; features record their digest."""
         keys = ("sample_rate", "hop", "n_fft", "n_mels", "f0_min", "f0_max", "edge_lead", "edge_trail", "edge_threshold_db")
-        return {**{key: getattr(self, key) for key in keys}, "feature_version": 3, "f0_estimator": "fcpe",
-                "pitch_reference_hz": 200, "log_floor": 1e-5}
+        return {**{key: getattr(self, key) for key in keys}, "feature_version": 4, "language": "ko",
+                "f0_estimator": "fcpe", "pitch_reference_hz": self.pitch_reference_hz, "log_floor": 1e-5}
 
     @property
     def acoustic_fingerprint(self):
@@ -126,7 +126,7 @@ def source():
         try:
             commit = run("rev-parse", "HEAD") + ("+modified" if run("status", "--porcelain", "--", ".") else "")
         except (OSError, subprocess.CalledProcessError) as error:
-            raise RuntimeError("cannot tell the commit of chibi-tts: run it from its Git checkout or set CHIBI_TTS_COMMIT") from error
+            raise RuntimeError("cannot tell the commit of chibi-tts-ko: run it from its Git checkout or set CHIBI_TTS_COMMIT") from error
     return {"repository": REPOSITORY, "commit": commit}
 
 

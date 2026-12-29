@@ -244,36 +244,58 @@ def gan_scale(reconstruction, gan, wave, index, step, recipe):
     return scale.clamp(max=recipe["gan_scale_max"]).detach()
 
 
-def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe):
+def _amp(amp_dtype, amp_device):
+    import contextlib
+    if amp_dtype is None:
+        return contextlib.nullcontext()
+    return torch.autocast(device_type=amp_device, dtype=amp_dtype, enabled=True)
+
+
+def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe, *, amp_dtype=None, amp_device="cuda", scaler=None):
     weights = recipe["weights"]
     set_learning_rates(optimizer, critic_optimizer, step, recipe)
     optimizer.zero_grad(set_to_none=True)
     probability = teacher_probability(step, recipe["teacher_hold"], recipe["teacher_ramp"], recipe["teacher_final"])
-    loss, metrics, auxiliary = system.objective(batch, probability, weights)
-    if step >= recipe["gan_start"]:
-        wave = auxiliary["wave"]
-        fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop, recipe["crop_samples"], recipe["crops"])
-        critic_optimizer.zero_grad(set_to_none=True)
-        d_loss = discriminator_loss(critics(real), critics(fake.detach()))
-        d_loss.backward()
-        nn.utils.clip_grad_norm_(critics.parameters(), 10, error_if_nonfinite=True)
-        critic_optimizer.step()
-        critics.requires_grad_(False)
-        try:
-            with torch.no_grad():
-                real_features = critics(real)
-            adversarial, matching = generator_gan_loss(real_features, critics(fake))
-            gan = adversarial + recipe["feature_matching"] * matching
-            scale = gan_scale(auxiliary["reconstruction"], gan, wave, index, step, recipe)
-            loss = loss + scale * gan
-            metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching, gan_scale=scale)
-            loss.backward()
-        finally:
-            critics.requires_grad_(True)
-    else:
-        loss.backward()
+    with _amp(amp_dtype, amp_device):
+        loss, metrics, auxiliary = system.objective(batch, probability, weights)
+        if step >= recipe["gan_start"]:
+            wave = auxiliary["wave"]
+            fake, real, index = crops(wave, batch["wave"], batch["frame_lengths"] * system.model.config.hop, recipe["crop_samples"], recipe["crops"])
+            critic_optimizer.zero_grad(set_to_none=True)
+            d_loss = discriminator_loss(critics(real), critics(fake.detach()))
+            scaled_d = scaler.scale(d_loss) if scaler is not None else d_loss
+            scaled_d.backward()
+            if scaler is not None:
+                scaler.unscale_(critic_optimizer)
+            nn.utils.clip_grad_norm_(critics.parameters(), 10, error_if_nonfinite=True)
+            if scaler is not None:
+                scaler.step(critic_optimizer)
+            else:
+                critic_optimizer.step()
+            critics.requires_grad_(False)
+            try:
+                with torch.no_grad():
+                    real_features = critics(real)
+                adversarial, matching = generator_gan_loss(real_features, critics(fake))
+                gan = adversarial + recipe["feature_matching"] * matching
+                scale = gan_scale(auxiliary["reconstruction"], gan, wave, index, step, recipe)
+                loss = loss + scale * gan
+                metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching, gan_scale=scale)
+                scaled_loss = scaler.scale(loss) if scaler is not None else loss
+                scaled_loss.backward()
+            finally:
+                critics.requires_grad_(True)
+        else:
+            scaled_loss = scaler.scale(loss) if scaler is not None else loss
+            scaled_loss.backward()
+    if scaler is not None:
+        scaler.unscale_(optimizer)
     grad = nn.utils.clip_grad_norm_(system.parameters(), recipe["grad_clip"], error_if_nonfinite=True)
-    optimizer.step()
+    if scaler is not None:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
     return {**{k: float(v.detach()) for k, v in metrics.items()}, "loss": float(loss.detach()), "grad_norm": float(grad),
             "frames": int(batch["frame_lengths"].sum()), "utterances": len(batch["frame_lengths"])}
 
@@ -281,12 +303,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
 GAN_METRICS = ("discriminator", "adversarial", "feature_matching", "gan_scale")
 
 
-def accumulate_step(system, critics, optimizer, critic_optimizer, parts, step, recipe):
-    """``optimize_step`` on one batch given as ``parts``, each small enough for memory, whose gradients are summed
-    before the update. A part's terms count by its share of the batch's frames and its critic terms by its share of
-    the utterances, which gives the whole batch's gradient when the parts are alike. Two things differ from
-    ``optimize_step``: the generator meets the critics before this step's update of them, since updating them first
-    would need every part's graph kept at once, and each part sets the GAN term's scale from its own gradients."""
+def accumulate_step(system, critics, optimizer, critic_optimizer, parts, step, recipe, *, amp_dtype=None, amp_device="cuda", scaler=None):
     weights = recipe["weights"]
     set_learning_rates(optimizer, critic_optimizer, step, recipe)
     optimizer.zero_grad(set_to_none=True)
@@ -295,40 +312,52 @@ def accumulate_step(system, critics, optimizer, critic_optimizer, parts, step, r
     hop = system.model.config.hop
     frames = sum(int(part["frame_lengths"].sum()) for part in parts)
     utterances = sum(len(part["frame_lengths"]) for part in parts)
-    # The windows are as long as the whole batch's would be.
     crop = min(recipe["crop_samples"], min(int(part["frame_lengths"].min()) for part in parts) * hop)
     adversarial_phase = step >= recipe["gan_start"]
     totals = {}
-    for part in parts:
-        share, count = int(part["frame_lengths"].sum()) / frames, len(part["frame_lengths"]) / utterances
-        loss, metrics, auxiliary = system.objective(part, probability, weights)
-        loss = share * loss
-        if adversarial_phase:
-            wave = auxiliary["wave"]
-            fake, real, index = crops(wave, part["wave"], part["frame_lengths"] * hop, crop, recipe["crops"])
-            d_loss = discriminator_loss(critics(real), critics(fake.detach()))
-            (count * d_loss).backward()
-            critics.requires_grad_(False)
-            try:
-                with torch.no_grad():
-                    real_features = critics(real)
-                adversarial, matching = generator_gan_loss(real_features, critics(fake))
-                gan = count * (adversarial + recipe["feature_matching"] * matching)
-                scale = gan_scale(share * auxiliary["reconstruction"], gan, wave, index, step, recipe)
-                loss = loss + scale * gan
-                metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching, gan_scale=scale)
-                loss.backward()
-            finally:
-                critics.requires_grad_(True)
-        else:
-            loss.backward()
-        for key, value in metrics.items():
-            totals[key] = totals.get(key, 0.0) + (count if key in GAN_METRICS else share) * float(value.detach())
-        totals["loss"] = totals.get("loss", 0.0) + float(loss.detach())
-        del loss, metrics, auxiliary
+    with _amp(amp_dtype, amp_device):
+        for part in parts:
+            share, count = int(part["frame_lengths"].sum()) / frames, len(part["frame_lengths"]) / utterances
+            loss, metrics, auxiliary = system.objective(part, probability, weights)
+            loss = share * loss
+            if adversarial_phase:
+                wave = auxiliary["wave"]
+                fake, real, index = crops(wave, part["wave"], part["frame_lengths"] * hop, crop, recipe["crops"])
+                d_loss = discriminator_loss(critics(real), critics(fake.detach()))
+                scaled_d = count * d_loss
+                (scaler.scale(scaled_d) if scaler is not None else scaled_d).backward()
+                critics.requires_grad_(False)
+                try:
+                    with torch.no_grad():
+                        real_features = critics(real)
+                    adversarial, matching = generator_gan_loss(real_features, critics(fake))
+                    gan = count * (adversarial + recipe["feature_matching"] * matching)
+                    scale = gan_scale(share * auxiliary["reconstruction"], gan, wave, index, step, recipe)
+                    loss = loss + scale * gan
+                    metrics.update(discriminator=d_loss, adversarial=adversarial, feature_matching=matching, gan_scale=scale)
+                    (scaler.scale(loss) if scaler is not None else loss).backward()
+                finally:
+                    critics.requires_grad_(True)
+            else:
+                (scaler.scale(loss) if scaler is not None else loss).backward()
+            for key, value in metrics.items():
+                totals[key] = totals.get(key, 0.0) + (count if key in GAN_METRICS else share) * float(value.detach())
+            totals["loss"] = totals.get("loss", 0.0) + float(loss.detach())
+            del loss, metrics, auxiliary
     if adversarial_phase:
+        if scaler is not None:
+            scaler.unscale_(critic_optimizer)
         nn.utils.clip_grad_norm_(critics.parameters(), 10, error_if_nonfinite=True)
-        critic_optimizer.step()
+        if scaler is not None:
+            scaler.step(critic_optimizer)
+        else:
+            critic_optimizer.step()
+    if scaler is not None:
+        scaler.unscale_(optimizer)
     grad = nn.utils.clip_grad_norm_(system.parameters(), recipe["grad_clip"], error_if_nonfinite=True)
-    optimizer.step()
+    if scaler is not None:
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        optimizer.step()
     return {**totals, "grad_norm": float(grad), "frames": frames, "utterances": utterances}
