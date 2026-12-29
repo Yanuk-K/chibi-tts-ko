@@ -232,8 +232,98 @@ _UNIT_READINGS = {
     "l": "리터", "gb": "기가바이트", "mb": "메가바이트", "kb": "킬로바이트", "tb": "테라바이트",
     "hz": "헤르츠", "khz": "킬로헤르츠", "mhz": "메가헤르츠", "ghz": "기가헤르츠",
     "mah": "밀리암페어시", "w": "와트", "v": "볼트", "a": "암페어", "m": "미터",
+    "제곱미터": "제곱미터", "제곱킬로미터": "제곱킬로미터", "제곱센티미터": "제곱센티미터",
+    "제곱밀리미터": "제곱밀리미터", "세제곱미터": "세제곱미터", "세제곱킬로미터": "세제곱킬로미터",
+    "세제곱센티미터": "세제곱센티미터", "세제곱밀리미터": "세제곱밀리미터",
 }
 _COUNTER_KEYS = tuple(sorted(set(_NATIVE_COUNTERS + _SINO_COUNTERS + tuple(_UNIT_READINGS)), key=len, reverse=True))
+
+_ENCLOSED_DIGITS = {}
+for _start, _count, _base in (
+    (0x2460, 20, 1), (0x2474, 20, 1), (0x2488, 20, 1),
+    (0x24EB, 10, 11), (0x24F5, 10, 1),
+    (0x2776, 10, 1), (0x2780, 10, 1), (0x278A, 10, 1),
+):
+    for _offset in range(_count):
+        _ENCLOSED_DIGITS[chr(_start + _offset)] = str(_base + _offset)
+_ENCLOSED_DIGITS["⓪"] = "0"
+_ENCLOSED_DIGITS["⓿"] = "0"
+_ENCLOSED_DIGIT_TRANS = str.maketrans({ord(char): value for char, value in _ENCLOSED_DIGITS.items()})
+
+_SUPERSCRIPTS = {"⁰": 0, "¹": 1, "²": 2, "³": 3, "⁴": 4, "⁵": 5, "⁶": 6, "⁷": 7, "⁸": 8, "⁹": 9}
+_SUPERSCRIPT_RE = re.compile("[" + "".join(_SUPERSCRIPTS) + "]+")
+_SUBSCRIPTS = {"₀": "0", "₁": "1", "₂": "2", "₃": "3", "₄": "4", "₅": "5", "₆": "6", "₇": "7", "₈": "8", "₉": "9"}
+_SUBSCRIPT_TRANS = str.maketrans(_SUBSCRIPTS)
+_AREA_UNIT_RE = re.compile(r"(?i)(?<![A-Za-z])(km|cm|mm|m)([²³])")
+_AREA_UNIT_BASE = {"km": "킬로미터", "cm": "센티미터", "mm": "밀리미터", "m": "미터"}
+_UNICODE_AREA_UNITS = {
+    "㎡": "제곱미터", "㎢": "제곱킬로미터", "㎟": "제곱밀리미터", "㎠": "제곱센티미터",
+    "㎥": "세제곱미터", "㎦": "세제곱킬로미터", "㎣": "세제곱밀리미터", "㎤": "세제곱센티미터",
+}
+_UNICODE_AREA_TRANS = str.maketrans(_UNICODE_AREA_UNITS)
+_FRACTION_WORDS = {
+    "½": "이분의 일", "⅓": "삼분의 일", "⅔": "삼분의 이", "¼": "사분의 일", "¾": "사분의 삼",
+    "⅕": "오분의 일", "⅖": "오분의 이", "⅗": "오분의 삼", "⅘": "오분의 사",
+    "⅙": "육분의 일", "⅚": "육분의 오", "⅛": "팔분의 일", "⅜": "팔분의 삼", "⅝": "팔분의 오", "⅞": "팔분의 칠",
+    "⅐": "칠분의 일", "⅑": "구분의 일", "⅒": "십분의 일",
+}
+_FRACTION_TRANS = str.maketrans(_FRACTION_WORDS)
+_MIXED_FRACTION_RE = re.compile(r"(?<=\d)([" + "".join(_FRACTION_WORDS) + "])")
+_FRACTION_SLASH_RE = re.compile(r"(?<![\d/⁄])(\d+)\s*[/⁄]\s*(\d+)(?!\s*[/⁄]\s*\d)")
+
+
+def _unicode_decimal_digits(text):
+    out = []
+    for char in text:
+        if "0" <= char <= "9":
+            out.append(char)
+        elif char.isdecimal():
+            out.append(str(unicodedata.decimal(char)))
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _area_unit_words(text):
+    text = text.translate(_UNICODE_AREA_TRANS)
+
+    def replace(match):
+        base = _AREA_UNIT_BASE[match.group(1).lower()]
+        return ("제곱" if match.group(2) == "²" else "세제곱") + base
+
+    return _AREA_UNIT_RE.sub(replace, text)
+
+
+def _superscript_korean(match):
+    digits = "".join(str(_SUPERSCRIPTS[char]) for char in match.group(0))
+    value = int(digits)
+    if value == 1:
+        word = "일제곱"
+    elif value == 2:
+        word = "제곱"
+    elif value == 3:
+        word = "세제곱"
+    elif value <= 9:
+        word = native_korean(value) + "제곱"
+    else:
+        word = sino_korean(value) + "제곱"
+    previous = match.string[match.start() - 1] if match.start() else ""
+    return ("의 " if previous and (previous.isalnum() or previous in ")]}") else "") + word
+
+
+def _unicode_fraction_words(text):
+    text = _MIXED_FRACTION_RE.sub(lambda match: "과 " + _FRACTION_WORDS[match.group(1)], text)
+    return text.translate(_FRACTION_TRANS)
+
+
+def _slash_fraction_words(text):
+    def slash(match):
+        numerator, denominator = int(match.group(1)), int(match.group(2))
+        return f"{sino_korean(denominator)}분의 {sino_korean(numerator)}"
+
+    return _FRACTION_SLASH_RE.sub(slash, text)
+
+
 _DATE_RE = re.compile(
     r"(?<!\d)(\d{4})\s*([.\-/])\s*(0?[1-9]|1[0-2])\s*\2\s*(0?[1-9]|[12]\d|3[01])(?!\d)"
 )
@@ -301,8 +391,13 @@ def normalize(text):
     text = unicodedata.normalize("NFC", text).translate(_FULLWIDTH)
     for source, target in _PUNCT_MAP.items():
         text = text.replace(source, target)
+    text = _unicode_decimal_digits(text).translate(_ENCLOSED_DIGIT_TRANS).translate(_SUBSCRIPT_TRANS)
+    text = _area_unit_words(text)
+    text = _unicode_fraction_words(text)
+    text = _SUPERSCRIPT_RE.sub(_superscript_korean, text)
     # Dates must be recognized before the negative-sign rewrite and before decimal grouping.
     text = _DATE_RE.sub(_date_korean, text)
+    text = _slash_fraction_words(text)
     text = re.sub(r"\.{2,}|…+", "…", text)
     text = re.sub(r"(?<=\d),(?=\d)", "", text)
     text = re.sub(r"-(?=\d)", "마이너스 ", text)
@@ -313,7 +408,7 @@ def normalize(text):
             out.append(char)
         elif char in " ,.!?…":
             out.append(char)
-        elif char.isdigit():
+        elif char.isdecimal():
             raise ValueError(f"unexpanded digit in normalized text: {text!r}")
         elif char.lower() in _LETTER_NAMES:
             out.append(_LETTER_NAMES[char.lower()])

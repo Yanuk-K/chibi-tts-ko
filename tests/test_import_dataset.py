@@ -88,6 +88,12 @@ class SplitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "two distinct texts"):
             split_by_text([{"id": "a", "text": "하나.", "speaker": "s"}, {"id": "b", "text": "하나.", "speaker": "s"}])
 
+    def test_split_accepts_circled_and_superscript_typography(self):
+        split = split_by_text([{"text": "① 첫 번째"}, {"text": "두 번째"}], validation_ratio=0.5)
+        self.assertEqual({row["split"] for row in split}, {"train", "validation"})
+        with self.assertRaisesRegex(ValueError, "two distinct texts"):
+            split_by_text([{"text": "① 첫 번째"}, {"text": "1 첫 번째"}])
+
     def test_split_groups_normalized_equivalents_and_rejects_a_single_group(self):
         with self.assertRaisesRegex(ValueError, "two distinct texts"):
             split_by_text([{"text": "3시"}, {"text": "세시"}])

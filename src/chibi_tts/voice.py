@@ -24,6 +24,7 @@ import dataclasses
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import time
 
 import torch
@@ -209,9 +210,16 @@ def run_steps(args, backend, log):
         voice_file = backend.make_voice(args.reference, reference)
         previews = [{"id": f"preview-{n}", "text": text, "voice_id": voice, "seed": 1, "split": "preview", "text_id": f"preview-{n}"}
                     for n, text in enumerate(PREVIEWS)]
-        backend.speak(previews, {voice: voice_file}, reference / "previews")
-        for n in range(len(PREVIEWS)):
-            (reference / "previews" / "wav24" / f"preview-{n}.wav").replace(reference / f"preview-{n}.wav")
+        manifest = backend.speak(previews, {voice: voice_file}, reference / "previews")
+        rows = {row["id"]: row for row in read_jsonl(manifest)}
+        for preview in previews:
+            identifier = preview["id"]
+            if identifier not in rows:
+                raise RuntimeError(f"teacher manifest {manifest} has no preview {identifier!r}")
+            source = Path(manifest).parent / rows[identifier]["audio"]
+            if not source.is_file():
+                raise FileNotFoundError(f"teacher preview audio is missing: {source}")
+            shutil.copy2(source, reference / f"{identifier}.wav")
         log(f"listen to {reference}/preview-*.wav before the rest runs")
     voice_file = backend.make_voice(args.reference, reference)
     done("reference")

@@ -5,17 +5,19 @@ from collections import Counter
 import json
 import math
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import numpy as np
+import soundfile as sf
 import torch
 
 from chibi_tts import config, voice
 from chibi_tts.infer import load
 from chibi_tts.model import ChibiTTS
-from chibi_tts.prepare.dataset import read_jsonl
+from chibi_tts.prepare.dataset import Local, read_jsonl
 from chibi_tts.text import annotation_identity
 from chibi_tts.train import TRAINING_FORMAT, atomic_save
 from chibi_tts.voice import (BANDS, CORPUS, UNFINISHED, add_voice, choose, choose_replay, choose_texts,
@@ -151,6 +153,46 @@ class StoppedRunTests(unittest.TestCase):
         self.assertEqual(self.add_voice(self.backend(reached=12)), UNFINISHED)
         self.assertFalse((self.args.work / "model").exists())
         self.assertEqual(self.add_voice(self.backend(), stop_after="train"), 0)
+
+
+class FreshPreviewTests(unittest.TestCase):
+    """A fresh add-voice run synthesizes its previews with the real custom command teacher."""
+
+    def test_fresh_work_dir_stop_after_reference_copies_both_digest_previews(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            c = small_config()
+            base = root / "base"
+            config.save(base / "model", ChibiTTS(c), IDENTITY, 10)
+            base_state = {"format": TRAINING_FORMAT, "input": annotation_identity(), "config": c.to_dict(), "step": 10,
+                          "system": {f"model.{k}": v for k, v in ChibiTTS(c).state_dict().items()}}
+            atomic_save(base_state, base / "last.pt")
+            script = root / "fake_tts.py"
+            script.write_text("import sys\nfrom pathlib import Path\nimport numpy as np\nimport soundfile as sf\n"
+                              "sf.write(Path(sys.argv[2]), np.zeros(2400, dtype=np.float32), 48000)\n")
+            reference = root / "me.wav"
+            sf.write(reference, np.zeros(4800, dtype=np.float32), 24000)
+            work = root / "work"
+            args = argparse.Namespace(voice="me", reference=[reference], base=base, work=work, sentences=2,
+                                      held_out=1, steps=5, set=[], stop_after="reference")
+            backend = Local(device="cpu", teacher="custom",
+                            teacher_cmd=f"{sys.executable} {script} {{text}} {{output}}")
+            with self.assertRaises(SystemExit) as stop:
+                add_voice(args, backend)
+            self.assertEqual(stop.exception.code, 0)
+            reference_dir = work / "reference"
+            manifest = reference_dir / "previews" / "manifest.jsonl"
+            rows = read_jsonl(manifest)
+            self.assertEqual([row["id"] for row in rows], [f"preview-{n}" for n in range(len(voice.PREVIEWS))])
+            for row in rows:
+                self.assertNotEqual(Path(row["audio"]).name, f"{row['id']}.wav")
+                self.assertTrue((reference_dir / "previews" / row["audio"]).is_file())
+                preview = reference_dir / f"{row['id']}.wav"
+                self.assertTrue(preview.is_file())
+                wave, rate = sf.read(preview)
+                self.assertEqual(rate, 24000)
+                self.assertGreater(wave.size, 0)
+                self.assertTrue(np.isfinite(wave).all())
 
 
 class AddVoiceWorkflowTests(unittest.TestCase):

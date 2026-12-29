@@ -75,6 +75,29 @@ def test_dates_and_multi_dot_numbers_are_spoken_in_full(source, expected):
     assert not any(char.isdigit() for char in normalized)
 
 
+def test_unicode_units_digits_fractions_and_superscripts_normalize_cleanly():
+    assert normalize("면적은 30m²입니다.") == "면적은 삼십제곱미터입니다."
+    assert layer1("면적은 30m²입니다.") == layer1("면적은 삼십제곱미터입니다.")
+    assert normalize("30m³") == "삼십세제곱미터"
+    assert normalize("5km²") == "오제곱킬로미터"
+    assert normalize("3cm²") == "삼제곱센티미터"
+    assert normalize("㎡") == "제곱미터"
+    assert normalize("① 첫 번째") == "일 첫 번째"
+    assert layer1("① 첫 번째") == layer1("일 첫 번째")
+    assert normalize("② 둘째") == "이 둘째"
+    assert normalize("⑴") == "일"
+    assert normalize("٣٠") == "삼십"
+    assert normalize("½") == "이분의 일"
+    assert normalize("1½") == "일과 이분의 일"
+    assert normalize("1/2") == "이분의 일"
+    assert normalize("x²") == "엑스의 제곱"
+    assert normalize("10³") == "십의 세제곱"
+    assert normalize("²") == "제곱"
+    assert layer1("½")[0] and layer1("x²")[0]
+    for source in ("면적은 30m²입니다.", "① 첫 번째", "½", "x²", "٣٠"):
+        assert not any(char.isdecimal() for char in normalize(source))
+
+
 def test_dotted_date_day_reaches_layer1_and_changes_it():
     symbols, _ = layer1("2026.12.28")
     later, _ = layer1("2026.12.29")
