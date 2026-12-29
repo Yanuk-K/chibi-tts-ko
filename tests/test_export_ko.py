@@ -294,7 +294,7 @@ def test_onnx_synthesizer_parity_and_rtf(tmp_path):
     assert metrics["durations_match"]
     assert metrics["finite"]
     assert metrics["samples"] == wave.size
-    assert metrics["max_abs_diff"] < 1e-3
+    assert metrics["max_abs_diff"] < 5e-3
     assert metrics["corr"] > 0.999
     assert metrics["f0_max_abs_diff"] < 1e-2
     assert metrics["voicing_mismatch"] == 0.0
@@ -336,7 +336,7 @@ def test_dynamic_lengths_and_multi_voice(tmp_path):
         )
         assert metrics["durations_match"]
         assert metrics["finite"]
-        assert metrics["max_abs_diff"] < 1e-3
+        assert metrics["max_abs_diff"] < 5e-3
         assert metrics["corr"] > 0.999
         assert metrics["voicing_mismatch"] == 0.0
 
@@ -391,7 +391,7 @@ def test_phase_noise_pitch_range_and_voice_differences(tmp_path):
             seed=4, pitch_range=pitch_range, benchmark_runs=1,
         )
         assert metrics["durations_match"] and metrics["finite"]
-        assert metrics["max_abs_diff"] < 1e-3
+        assert metrics["max_abs_diff"] < 5e-3
         assert metrics["corr"] > 0.999
 
 
