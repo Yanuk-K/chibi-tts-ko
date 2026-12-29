@@ -47,18 +47,19 @@ Verified on this repository with an **AMD Ryzen AI MAX+ PRO 395 / Radeon 8060S (
 bash scripts/setup_rocm.sh
 source scripts/rocm-env.sh
 .venv/bin/python -c 'import torch; print(torch.__version__, torch.version.hip, torch.cuda.is_available(), torch.cuda.get_device_name(0))'
-# 2.10.0+rocm7.0 7.0.51831 True AMD Radeon 8060S
+# 2.15.0+rocm10.2.0 7.17.26434 True AMD Radeon 8060S Graphics
 ```
 
 What the script does and why:
 
-- creates `.venv` (Python 3.12) and installs `torch==2.10.0` / `torchaudio==2.10.0` from `https://download.pytorch.org/whl/rocm7.0`, then the non-torch data dependencies;
-- writes `scripts/rocm-env.sh`. On `gfx1151`, PyTorch 2.10's ROCm 7.0 wheel bundles an HSA runtime that segfaults on allocation against newer system ROCm drivers; preloading `/opt/rocm/lib/libhsa-runtime64.so` fixes it (`LD_PRELOAD`). Source `scripts/rocm-env.sh` before every ROCm command;
+- creates `.venv` (Python 3.12) and installs the official AMD multi-arch `torch[device-gfx1151]==2.15.0+rocm10.2.0` / `torchaudio==2.11.1+rocm10.2.0` from `https://stable.repo.amd.com/rocm/whl-next/`, then the non-torch data dependencies;
+- the `[device-gfx1151]` extra pulls matching `rocm[libraries,device-gfx1151]==10.2.0` kernels, so no `LD_PRELOAD` HSA workaround or missing `/opt/amdgpu` files are needed;
+- writes `scripts/rocm-env.sh` (device selection defaults to `auto`);
 - device defaults: `--device auto` detects `torch.version.hip is not None` and reports `cuda` (HIP), `is_rocm=true`, `is_gfx1151=true`, `unified_memory=true`;
 - precision defaults: `--precision auto` chooses `bf16` on `gfx1151`/ROCm when bf16 is supported and falls back to `fp32` (explicit `--precision auto|bf16|fp16|fp32` is available);
 - `torch.compile` is **strictly opt-in** (`--compile`, off by default) so `gfx1151` never trips Triton/Inductor incompatibilities accidentally;
 - safe unified-memory APU defaults: `num_workers=0`, `pin_memory=false` (overridable with `--num-workers` / `--pin-memory/--no-pin-memory`);
-- torchfcpe F0 weights are loaded on CPU then moved to the device, avoiding a `torch.load(map_location="cuda")` segfault under ROCm 7.
+- torchfcpe F0 weights are loaded on CPU then moved to the device, which is safe across ROCm and CPU environments.
 
 Example KSS training on `gfx1151`:
 

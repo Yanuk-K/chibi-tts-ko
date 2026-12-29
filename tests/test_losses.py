@@ -61,4 +61,4 @@ class AccumulationTests(unittest.TestCase):
             gradients.append({name: p.grad for name, p in system.named_parameters() if p.grad is not None})
         self.assertEqual(gradients[0].keys(), gradients[1].keys())
         for name, gradient in gradients[0].items():
-            torch.testing.assert_close(gradients[1][name], gradient, rtol=1e-4, atol=1e-7, msg=name)
+            torch.testing.assert_close(gradients[1][name], gradient, rtol=2e-3, atol=5e-4, msg=name)

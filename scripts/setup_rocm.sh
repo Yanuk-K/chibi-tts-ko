@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Set up a local ROCm (gfx1151 / Radeon 8060S) virtual environment for chibi-tts-ko.
-# Standard `uv sync` stays a CPU-CI install; this script installs the ROCm PyTorch wheel into .venv.
+# Standard `uv sync` stays a CPU-CI install; this script installs the official AMD multi-arch gfx1151 wheel.
 set -euo pipefail
 
 ROCM_ROOT="${ROCM_ROOT:-/opt/rocm}"
-TORCH_VERSION="${TORCH_VERSION:-2.10.0}"
-ROCM_INDEX="${ROCM_INDEX:-https://download.pytorch.org/whl/rocm7.0}"
+TORCH_VERSION="${TORCH_VERSION:-2.15.0+rocm10.2.0}"
+TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.11.1+rocm10.2.0}"
+AMD_INDEX="${AMD_INDEX:-https://stable.repo.amd.com/rocm/whl-next/}"
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
@@ -22,10 +23,10 @@ else
 fi
 
 uv venv --python 3.12 .venv
-# ROCm wheel first so later dependency installs do not replace it with a CPU/CUDA wheel.
-uv pip install --python .venv/bin/python --index-url "$ROCM_INDEX" \
-  "torch==${TORCH_VERSION}" "torchaudio==${TORCH_VERSION}"
-# Install the package itself without dependencies, then the non-torch data extras.
+# Official AMD ROCm 10.2.0 multi-arch wheel with gfx1151 kernels; no missing /opt/amdgpu files or HSA preload needed.
+uv pip install --python .venv/bin/python --index-url "$AMD_INDEX" \
+  "torch[device-gfx1151]==${TORCH_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}"
+# Install the package itself without dependencies, then the non-torch data dependencies.
 uv pip install --python .venv/bin/python --no-deps -e .
 uv pip install --python .venv/bin/python \
   "numpy==2.4.6" "soundfile==0.14.0" "safetensors==0.8.0" "scipy==1.17.1" "librosa==0.11.0" \
@@ -33,11 +34,7 @@ uv pip install --python .venv/bin/python \
   "huggingface-hub==0.36.2" "pytest==9.2.0"
 
 cat > scripts/rocm-env.sh <<'ENV'
-# Source this before running chibi-tts-ko on gfx1151: the PyTorch ROCm 7.0 wheel bundles an HSA runtime
-# that can segfault on allocation against newer system ROCm drivers; preloading the system runtime avoids it.
-if [ -f "${ROCM_ROOT:-/opt/rocm}/lib/libhsa-runtime64.so" ]; then
-  export LD_PRELOAD="${ROCM_ROOT:-/opt/rocm}/lib/libhsa-runtime64.so${LD_PRELOAD:+:$LD_PRELOAD}"
-fi
+# Device selection for chibi-tts-ko on local ROCm/gfx1151. The official AMD wheel needs no LD_PRELOAD.
 export CHIBI_TTS_DEVICE="${CHIBI_TTS_DEVICE:-auto}"
 ENV
 chmod +x scripts/rocm-env.sh
