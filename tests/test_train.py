@@ -107,7 +107,7 @@ def test_new_voices_start_from_the_mean_of_the_known_ones():
     from chibi_tts.losses import TrainingSystem
     from chibi_tts.train import load_with_new_voices
     old = TrainingSystem(small_config())
-    new = TrainingSystem(small_config(voices=("yamato", "mio", "added")))
+    new = TrainingSystem(small_config(voices=("sunhi", "injoon", "added")))
     load_with_new_voices(new, old.state_dict(), 2)
     for name in ("voices", "frame_voices"):
         table, before = getattr(new.model, name).weight, getattr(old.model, name).weight
@@ -117,11 +117,11 @@ def test_new_voices_start_from_the_mean_of_the_known_ones():
 
 class SelectionTests(unittest.TestCase):
     def test_balanced_selection_and_leakage_report(self):
-        first, second = sorted(Config(voices=("yamato", "mio")).voices)                       # voices take turns in the order of their names
+        first, second = sorted(Config(voices=("sunhi", "injoon")).voices)                       # voices take turns in the order of their names
         rows = [{"speaker": second}] * 8 + [{"speaker": first}] * 8
         indices = balanced_indices(SimpleNamespace(rows=rows), 4)
         self.assertEqual([rows[i]["speaker"] for i in indices], [first, second, first, second])
-        train = SimpleNamespace(rows=[{"id": f"a_{first}", "text_hash": "same", "text": "こんにちは。"}])
-        validation = SimpleNamespace(rows=[{"id": f"a_{second}", "text_hash": "same", "text": "こんにちは。"}])
+        train = SimpleNamespace(rows=[{"id": f"a_{first}", "text_hash": "same", "text": "안녕하세요."}])
+        validation = SimpleNamespace(rows=[{"id": f"a_{second}", "text_hash": "same", "text": "안녕하세요."}])
         with self.assertRaisesRegex(ValueError, f"a_{second}.*a_{first}"):
             check_leakage(train, validation)

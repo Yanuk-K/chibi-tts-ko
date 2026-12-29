@@ -18,7 +18,7 @@ MIN_FRAMES = 32
 PROVENANCE = ("text_id", "origin", "source_license", "teacher_model", "reference_audio")
 
 
-def prepare(source, output, split, c):
+def prepare(source, output, split, c, device=None):
     """The features of the clips of ``source`` (JSONL of id, text, voice_id, audio relative to it, split) in ``output``:
     <split>/ holds one file a clip, <split>.jsonl the accepted clips and <split>.rejected.jsonl the others with reasons."""
     import soundfile as sf
@@ -32,10 +32,11 @@ def prepare(source, output, split, c):
     (output / split).mkdir(parents=True, exist_ok=True)
     atomic_json(output / "features.json", {"fingerprint": c.acoustic_fingerprint, "fields": c.acoustic_config})
     atomic_json(metadata_path, {"identity": identity, "complete": False})
+    rows = read_jsonl(source)
     entries, rejected = recover(manifest), recover(rejects)
     done = {r["id"] for r in entries + rejected}
     with manifest.open("a", encoding="utf-8") as accepted_stream, rejects.open("a", encoding="utf-8") as rejected_stream:
-        for row in read_jsonl(source):
+        for row in rows:
             if row["id"] in done:
                 continue
             try:
@@ -49,7 +50,7 @@ def prepare(source, output, split, c):
                 if not MIN_FRAMES <= frames <= c.max_frames:
                     raise ValueError("audio duration outside admission limits")
                 name = hashlib.sha256(row["id"].encode()).hexdigest() + ".pt"
-                sample = extract(wave, c)
+                sample = extract(wave, c, device=device)
                 temporary = output / split / (name + ".tmp")
                 with temporary.open("wb") as stream:
                     torch.save(sample, stream)
@@ -65,6 +66,6 @@ def prepare(source, output, split, c):
                                      "provenance": {k: row[k] for k in PROVENANCE if k in row}})
     accepted, refused = len(recover(manifest)), len(recover(rejects))
     atomic_json(metadata_path, {"identity": identity, "complete": True, "accepted": accepted, "rejected": refused})
-    if not accepted:
+    if not accepted and rows:
         raise ValueError(f"no clip of {source} could be used; see {rejects}")
     return accepted, refused

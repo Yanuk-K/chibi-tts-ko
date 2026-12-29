@@ -1,11 +1,11 @@
-"""A model's free-running speech against the teacher's recordings.
+"""A model's free-running Korean speech against the teacher's recordings.
 
-    chibi-tts evaluate --model runs/x/model --yomi YOMI --yomi-words WORDS --annotations data/x/annotations --output eval/x
+    chibi-tts evaluate --model runs/x/model --annotations data/x/annotations --output eval/x
 
 For clips of each split and new sentences, speech is made from the text alone, written as WAVE files beside the
-recording, compared with it in length, pitch spread and log-mel distance, and transcribed with an ASR model to count the
-phonemes it says otherwise than the text (``--no-asr`` leaves this out). The front end is also checked to give the
-annotated tokens again. report.json holds every clip and the means per split and voice.
+recording, compared with it in length, pitch spread and log-mel distance, and transcribed with a Korean ASR backend to
+count character error rate (CER) and Jamo phoneme error rate (PER) (``--skip-asr-check`` leaves this out). The front
+end is also checked to give the annotated tokens again. report.json holds every clip and the means per split and voice.
 """
 import argparse
 import hashlib
@@ -16,28 +16,28 @@ import numpy as np
 import torch
 
 from .data import AnnotatedDataset
+from .device import resolve_device
 from .infer import load, utterance
 from .losses import SpectralLoss
-from .text import model_input, phoneme_error_rate, read
-from .text import reader as yomi_reader
+from .prepare.asr import load_asr
+from .text import character_error_rate, jamo_error_rate, model_input, read, reader as korean_reader
 
-# Sentences in no split: a question, numbers, rare loanword sounds, an accent pair, an exclamation, casual speech and a
-# long sentence.
 NOVEL_SENTENCES = (
-    "駅前の新しいパン屋さんは、朝七時から開いているそうです。",
-    "週末の天気はどうなるのか、もう調べてみましたか？",
-    "このティーカップは、2400円で買ったお気に入りです。",
-    "雨が上がったら、公園で子どもたちに飴を配ろう。",
-    "ヴァイオリンとフルートのデュエットが、ホールいっぱいに響いた。",
-    "うわっ、もうこんな時間！急がないと間に合わないよ！",
-    "ねえ、昨日のドラマの続き、一緒に見ない？",
-    "冷蔵庫に残っていた野菜を全部刻んで、大きな鍋でじっくり煮込むと、体の温まるスープができあがります。",
+    "역 앞의 새 빵집은 아침 일곱 시부터 문을 연다고 합니다.",
+    "주말 날씨는 어떻게 될까요, 이미 알아보셨나요?",
+    "이 찻잔은 이천사백 원에 산 아끼는 물건입니다.",
+    "비가 그치면 공원에서 아이들에게 사탕을 나눠 주자.",
+    "바이올린과 플루트의 듀엣이 홀 가득 울려 퍼졌다.",
+    "와, 벌써 이렇게 늦었어! 서두르지 않으면 늦겠어!",
+    "있잖아, 어제 드라마 다음 편 같이 볼래?",
+    "냉장고에 남아 있던 채소를 모두 썰어서 큰 냄비에 푹 끓이면 몸을 따뜻하게 해 주는 국이 완성됩니다.",
 )
 SPLITS = ("train", "validation", "test")
 PER_VOICE = 4
 ASR_MODEL = "large-v3-turbo"
 SEMITONES = 12 / np.log(2)
-MEASURES = ("generated_per", "reference_per", "duration_ratio", "mel_dtw", "generated_pitch_std", "reference_pitch_std")
+MEASURES = ("generated_cer", "generated_per", "reference_cer", "reference_per", "duration_ratio", "mel_dtw",
+            "generated_pitch_std", "reference_pitch_std")
 
 
 def spread(indices, lengths, count):
@@ -69,23 +69,27 @@ def pitch_std(prosody, voiced):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="chibi-tts evaluate", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(prog="chibi-tts evaluate", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", type=Path, required=True, help="the checkpoint folder")
-    parser.add_argument("--yomi", type=Path, required=True, help="the chibi-yomi checkpoint folder")
-    parser.add_argument("--yomi-words", type=Path, required=True, help="chibi-yomi's English word dictionary")
     parser.add_argument("--annotations", type=Path, required=True, help="the folder with train/validation/test.jsonl")
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--no-asr", action="store_true", help="leave out the transcription, which needs faster-whisper")
-    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--skip-asr-check", "--no-asr", dest="skip_asr_check", action="store_true",
+                        help="leave out the Korean ASR transcription")
+    parser.add_argument("--asr-backend", choices=("faster-whisper", "qwen3-asr", "sensevoice", "command"), default="faster-whisper")
+    parser.add_argument("--asr-model", help="ASR model id")
+    parser.add_argument("--asr-cmd", help="command transcript template with {audio} and optional {output}")
+    parser.add_argument("--device", default="auto", help="auto|cuda|rocm|mps|cpu")
     args = parser.parse_args(argv)
     import soundfile as sf
-    model = load(args.model, args.device)
-    reader = yomi_reader(args.yomi, args.yomi_words, args.device)
+    device = resolve_device(args.device)
+    model = load(args.model, device)
+    reader = korean_reader()
     c = model.config
     spectral = SpectralLoss(c.sample_rate)
     audio = args.output / "audio"
     audio.mkdir(parents=True, exist_ok=True)
-    datasets = {split: AnnotatedDataset(args.annotations / f"{split}.jsonl", c) for split in SPLITS}
+    datasets = {split: AnnotatedDataset(args.annotations / f"{split}.jsonl", c) for split in SPLITS if (args.annotations / f"{split}.jsonl").exists()}
     known = {row["text_hash"] for dataset in datasets.values() for row in dataset.rows}
     jobs = []
     for split, dataset in datasets.items():
@@ -101,7 +105,7 @@ def main(argv=None):
     for job in jobs:
         layer = read(reader, job["text"])
         if layer is None:
-            raise ValueError(f"chibi-yomi finds nothing to read in {job['text']!r}")
+            raise ValueError(f"the Korean reader finds nothing to read in {job['text']!r}")
         symbols, ids, stress = model_input(*layer)
         wave, out = utterance(model, ids, stress, job["voice"])
         sf.write(audio / f"{job['id']}-generated.wav", scaled(wave.numpy()), c.sample_rate, subtype="PCM_16")
@@ -121,18 +125,16 @@ def main(argv=None):
         samples.append(record)
         print(json.dumps({"synthesized": record["id"]}), flush=True)
 
-    if not args.no_asr:
-        from faster_whisper import WhisperModel
-        from scipy.signal import resample_poly
-        asr = WhisperModel(ASR_MODEL, device="cpu", compute_type="int8", cpu_threads=8)
+    asr = None if args.skip_asr_check else load_asr(args.asr_backend, args.asr_model, args.asr_cmd, device=device)
+    if asr is not None:
         for record in samples:
             for kind in ("generated", "reference"):
                 if kind in record:
                     wave, rate = sf.read(audio / record[kind], dtype="float32")
-                    wave = resample_poly(wave, 2, 3).astype(np.float32)      # 24 kHz to the 16 kHz the ASR model hears
-                    segments, _ = asr.transcribe(wave, language="ja", beam_size=5, condition_on_previous_text=False, temperature=0.0)
-                    record[f"{kind}_transcript"] = "".join(segment.text.strip() for segment in segments).strip()
-                    record[f"{kind}_per"] = round(phoneme_error_rate(reader, record["text"], record[f"{kind}_transcript"]), 4)
+                    transcript = asr.transcribe(wave, rate)
+                    record[f"{kind}_transcript"] = transcript
+                    record[f"{kind}_cer"] = round(character_error_rate(record["text"], transcript), 4)
+                    record[f"{kind}_per"] = round(jamo_error_rate(record["text"], transcript), 4)
 
     summary = {}
     for group in sorted({s["group"] for s in samples}):
@@ -143,7 +145,7 @@ def main(argv=None):
                                                                 for key in MEASURES
                                                                 for values in [[s[key] for s in chosen if s.get(key) is not None]]}}
     mismatched = [s["id"] for s in samples if s.get("tokens_match_annotation") is False]
-    report = {"model": str(args.model), "step": model.card["step"], "asr_model": None if args.no_asr else f"faster-whisper {ASR_MODEL}",
+    report = {"model": str(args.model), "step": model.card["step"], "asr_model": None if asr is None else asr.name,
               "front_end_token_mismatches": mismatched, "summary": summary, "samples": samples}
     (args.output / "report.json").write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     print(json.dumps({"summary": summary, "front_end_token_mismatches": len(mismatched)}, indent=1))

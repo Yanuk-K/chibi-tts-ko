@@ -1,93 +1,177 @@
 import pytest
 
-from chibi_tts.text import (FALL, HIGH, LOW, SYMBOL_TO_ID, SYMBOLS, devoice, finished, model_input, read, reading, sentences,
-                            shorter)
-from conftest import Reader, layer1
+from chibi_tts import text
+from chibi_tts.text import (BOS, CONTINUATION, EOS, EXCLAMATION, PUNCTUATION, QUESTION, SIL, SP, STATEMENT,
+                            SYMBOL_TO_ID, SYMBOLS, character_error_rate, decompose_text, finished, g2p, jamo_error_rate,
+                            layer1, model_input, normalize, phoneme_error_rate, read, reading, sentences, shorter)
+from conftest import Reader
 
 
-def devoiced(spec):
-    symbols, pitch = layer1(spec)
-    return [s for s in devoice(symbols, pitch) if s in ("I", "U", "i", "u")]
+PHONOLOGY = [
+    # liaison
+    ("한국어", "한구거"), ("꽃이", "꼬치"), ("옷이", "오시"), ("끝이", "끄치"), ("밖에", "바께"),
+    # nasalization
+    ("국민", "궁민"), ("학년", "항년"), ("밥물", "밤물"), ("닫는", "단는"), ("독립", "동닙"),
+    # liquidization
+    ("신라", "실라"), ("칼날", "칼랄"), ("설날", "설랄"), ("한여름", "하녀름"),
+    # palatalization
+    ("같이", "가치"), ("굳이", "구지"), ("밭이", "바치"), ("굳히다", "구치다"), ("닫히다", "다치다"),
+    # aspiration and ㅎ deletion
+    ("좋다", "조타"), ("좋아", "조아"), ("놓고", "노코"), ("놓지", "노치"), ("축하", "추카"),
+    ("입학", "이팍"), ("잡히다", "자피다"), ("많다", "만타"), ("많아", "마나"), ("싫다", "실타"), ("싫어", "시러"),
+    # tensification
+    ("국밥", "국빱"), ("학교", "학꾜"), ("악기", "악끼"), ("옷고름", "옫꼬름"), ("꽃다발", "꼳따발"),
+    # double codas
+    ("읽고", "일꼬"), ("읽다", "익따"), ("읽어", "일거"), ("없다", "업따"), ("없이", "업씨"),
+    ("앉다", "안따"), ("앉아", "안자"), ("닭", "닥"), ("삶이", "살미"), ("값이", "갑씨"),
+    # coda neutralization
+    ("꽃", "꼳"), ("부엌", "부억"), ("앞", "압"), ("옷", "옫"), ("밖", "박"),
+]
 
 
-def test_the_devoicing_rule():
-    assert devoiced("k:1 i:1 t:2 a:2") == ["I"]                       # き before t
-    assert devoiced("k:3 i:3 t:1 a:1") == ["i"]                       # a nucleus is not devoiced
-    assert devoiced("k:1 i:1 g:2 a:2") == ["i"]                       # not before a voiced consonant
-    assert devoiced("g:1 i:1 t:2 a:2") == ["i"]                       # not after one
-    assert devoiced("k:1 i:1 cl:2 t:2 o:2") == ["i"]                  # not before っ
-    assert devoiced("d:1 e:2 s:2 u:2 _") == ["U"]                     # す before a pause: です
-    assert devoiced("d:1 e:2 s:2 u:2") == ["U"]                       # and at the end
-    assert devoiced("a:1 k:2 i:2 _") == ["i"]                         # only す at the end
-    assert devoiced("k:1 i:1 k:2 u:2 t:2 a:2") == ["I", "u"]          # not twice in a row
-    assert devoiced("ch:1 i:1 sh:2 i:2 k:2 a:2") == ["i", "I"]        # two before a fricative: the second
-    assert devoiced("k:1 i:1 # t:2 a:2") == ["I"]                     # across a phrase boundary
+@pytest.mark.parametrize("word, expected", PHONOLOGY)
+def test_korean_phonological_rules(word, expected):
+    assert g2p(word) == expected
 
 
-def test_the_model_reads_layer_1_devoiced_with_the_pitch_values_kept():
-    symbols, ids, stress = model_input(*layer1("h:3 a:3 sh:1 i:1 # k:1 i:1 t:2 a:2 _"))
-    assert symbols == ("<bos>", "h", "a", "sh", "I", "<sp>", "k", "i", "t", "a", "_", "<eos>")
-    assert ids == tuple(SYMBOL_TO_ID[s] for s in symbols)
-    assert stress == (0, FALL, FALL, LOW, LOW, 0, LOW, LOW, HIGH, HIGH, 0, 0)
-    assert SYMBOLS[0] == "<pad>" and len(set(SYMBOLS)) == len(SYMBOLS)
+def test_normalization_nfc_whitespace_and_punctuation():
+    assert normalize("  안녕   하세요！！ ") == "안녕 하세요!!"
+    assert normalize("정말？　좋아요…") == "정말? 좋아요…"
+    assert normalize("가，나、다。") == "가,나,다."
+    assert normalize("ＡＢＣ") == "에이비씨"
+    assert normalize("rgb") == "아르지비"
+    # NFC composes decomposed Hangul into one syllable.
+    decomposed = "\u1112\u1161\u11ab\u1100\u116e\u11a8"
+    assert normalize(decomposed) == "한국"
 
 
-@pytest.mark.parametrize("layer", [
-    (("<bos>", "k", "A", "<eos>"), (0, 1, 1, 0)),           # devoicing is the rule's, not the front end's
-    (("<bos>", "<unk>", "a", "<eos>"), (0, 1, 1, 0)),       # no symbol for an unknown sound
-    (("<bos>", "x", "a", "<eos>"), (0, 1, 1, 0)),           # not a symbol at all
-    (("<bos>", "a", "<eos>"), (0, 4, 0)),                   # no pitch value 4
-    (("<bos>", "a", "<eos>"), (0, 0, 0)),                   # a phoneme without pitch
-    (("<bos>", "<sp>", "<eos>"), (0, 0, 0)),                # nothing to say
-    (("<bos>", "a", "<eos>"), (0, 1)),
-    (("a", "<eos>"), (1, 0)),
+@pytest.mark.parametrize("source, expected", [
+    ("3개", "세개"), ("20살", "스무살"), ("12시", "열두시"), ("1번", "한번"),
+    ("2024년", "이천이십사년"), ("3월", "삼월"), ("30분", "삼십분"), ("100원", "백원"),
+    ("3.14", "삼점일사"), ("5kg", "오킬로그램"), ("50%", "오십퍼센트"), ("2GB", "이기가바이트"),
+    ("1,400원", "천사백원"), ("0", "영"), ("-3", "마이너스 삼"),
 ])
-def test_what_is_not_layer_1_is_refused(layer):
-    with pytest.raises(ValueError):
-        model_input(*layer)
+def test_numbers_counters_units_and_symbols_are_expanded(source, expected):
+    assert normalize(source) == expected
+
+
+def test_pronounciation_applies_rules_across_words_with_punctuation():
+    assert g2p("안녕하세요, 반갑습니다.") == "안녕하세요, 반갑씀니다."
+    assert g2p("한국어를 공부해요.") == "한구거를 공부해요."
+    assert g2p("국밥 먹고 학교 가요.") == "국빱 먹꼬 학꾜 가요."
+
+
+def test_positional_jamo_tokens_skip_silent_onset_and_use_neutralized_codas():
+    tokens = decompose_text("한국어")
+    assert tokens == ["L_ㅎ", "V_ㅏ", "T_ㄴ", "L_ㄱ", "V_ㅜ", "L_ㄱ", "V_ㅓ"]
+    assert all(token in text.PHONE_SET for token in tokens)
+    tokens = decompose_text("꽃")
+    assert tokens == ["L_ㄲ", "V_ㅗ", "T_ㄷ"]
+
+
+def test_layer_1_places_boundaries_punctuation_and_silence():
+    symbols, stress = layer1("안녕하세요, 반갑습니다.")
+    assert symbols[0] == BOS and symbols[-1] == EOS
+    assert symbols.count(SIL) == 2
+    assert SP not in symbols                     # no word space around punctuation
+    assert "," in symbols and "." in symbols
+    spaced, _ = layer1("안녕하세요 반갑습니다.")
+    assert SP in spaced
+    # no silent onset token was written for the vowel-initial syllables
+    assert "L_ㅇ" not in symbols
+    assert len(symbols) == len(stress)
+    assert stress[0] == STATEMENT and stress[-1] == STATEMENT
+
+
+def test_intonation_classes_come_from_clause_punctuation():
+    for sentence, expected in (("평범한 문장.", STATEMENT), ("정말 그래요?", QUESTION),
+                               ("정말 좋아요!", EXCLAMATION), ("잠깐…", CONTINUATION)):
+        symbols, stress = layer1(sentence)
+        phones = [p for s, p in zip(symbols, stress) if s in text.PHONE_SET]
+        assert phones and set(phones) == {expected}
+        assert all(0 <= p < 4 for p in stress)
+    symbols, stress = layer1("계속 이어져, 다음 말.")
+    phones_before = [p for s, p in zip(symbols, stress) if s in text.PHONE_SET]
+    # tokens through the comma's <sil> are continuation; the next clause is a statement
+    comma = symbols.index(",")
+    sil = symbols.index(SIL, comma)
+    assert set(stress[1:sil + 1]) == {CONTINUATION}
+    assert set(stress[sil + 1:-1]) == {STATEMENT}
+    assert len(phones_before) > 0
+
+
+def test_model_input_accepts_korean_layer_1_and_refuses_bad_layers():
+    symbols, stress = layer1("학교에 가요.")
+    got_symbols, ids, got_stress = model_input(symbols, stress)
+    assert got_symbols == symbols and got_stress == stress
+    assert ids == tuple(SYMBOL_TO_ID[s] for s in symbols)
+    assert len(set(SYMBOLS)) == len(SYMBOLS) and SYMBOLS[0] == "<pad>"
+    for layer in [
+        (("<bos>", "V_ㅏ", "<eos>"), (0, 1, 0)),                # valid minimal layer is accepted below
+    ]:
+        assert model_input(*layer)[0] == layer[0]
+    for bad in [
+        (("<bos>", "<sil>", "<eos>"), (0, 0, 0)),                # nothing to say
+        (("<bos>", "V_ㅏ", "<eos>"), (0, 4, 0)),                 # out of range intonation
+        (("<bos>", "V_ㅏ", "<eos>"), (0, 1)),                    # length mismatch
+        (("V_ㅏ", "<eos>"), (0, 0)),                             # no <bos>
+        (("<bos>", "x", "<eos>"), (0, 0, 0)),                    # unknown symbol
+        (("<bos>", "<pad>", "<eos>"), (0, 0, 0)),                # pad is not layer 1
+    ]:
+        with pytest.raises(ValueError):
+            model_input(*bad)
 
 
 def test_a_text_with_nothing_to_read_gives_no_layer_but_other_errors_pass():
-    reader = Reader()
-    assert read(reader, "😀") is None
-    assert reading(reader, "😀") == []
-    assert read(reader, "あい") == (("<bos>", "k", "a", "k", "a", "_", "<eos>"), (0, 1, 1, 2, 2, 0, 0))
+    assert read(Reader(), "😀!!!") is None
+    assert reading(Reader(), "😀!!!") == []
+    layer = read(Reader(), "안녕")
+    assert layer is not None and layer[0][0] == BOS and layer[0][-1] == EOS
 
     class Broken:
         def read(self, text):
             raise ValueError("the model is broken")
     with pytest.raises(ValueError, match="broken"):
-        read(Broken(), "あい")
+        read(Broken(), "안녕")
 
 
 SENTENCES = (
-    ("一つ目。二つ目！三つ目？", ["一つ目。", "二つ目！", "三つ目？"]),
-    ("彼は「行こう。」と言った。次。", ["彼は「行こう。」と言った。", "次。"]),        # inside brackets no sentence ends
-    ("本当？！そう。", ["本当？！", "そう。"]),
-    ("行こう！」次。", ["行こう！」", "次。"]),
-    ("一行目\n二行目", ["一行目", "二行目"]),
-    ("……！！！ こんにちは。🙂", ["こんにちは。🙂"]),                                  # nothing to read in "……！！！"
-    ("１．５倍です。円周率は３．１４です。", ["１．５倍です。", "円周率は３．１４です。"]),   # a decimal point ends nothing
+    ("하나. 둘! 셋?", ["하나.", "둘!", "셋?"]),
+    ("그는 「가자.」라고 말했다. 다음.", ["그는 「가자.」라고 말했다.", "다음."]),
+    ("정말?! 그래.", ["정말?!", "그래."]),
+    ("가자!」 다음.", ["가자!」", "다음."]),
+    ("첫 줄\n둘째 줄", ["첫 줄", "둘째 줄"]),
+    ("……!!! 안녕. 🙂", ["안녕. 🙂"]),
+    ("1.5배입니다. 원주율은 3.14입니다.", ["1.5배입니다.", "원주율은 3.14입니다."]),
     ("   ", []),
 )
 
 
-@pytest.mark.parametrize("text, expected", SENTENCES)
-def test_sentences(text, expected):
-    assert sentences(text) == expected
+@pytest.mark.parametrize("value, expected", SENTENCES)
+def test_sentences(value, expected):
+    assert sentences(value) == expected
 
 
-@pytest.mark.parametrize("text, expected", [
-    ("こんにちは", "こんにちは。"), ("こんにちは \n", "こんにちは。"), ("一つ目。二つ目", "一つ目。二つ目。"),
-    ("彼は「はい」と言った", "彼は「はい」と言った。"), ("またね🙂", "またね🙂。"),
-    ("こんにちは。", "こんにちは。"), ("本当？！", "本当？！"), ("待って…", "待って…"), ("ええと、", "ええと、"),
-    ("「行こう！」", "「行こう！」"), ("", "")])
-def test_a_text_that_ends_without_a_mark_gets_a_full_stop(text, expected):
-    assert finished(text) == expected
+@pytest.mark.parametrize("value, expected", [
+    ("안녕하세요", "안녕하세요."), ("안녕하세요 \n", "안녕하세요."), ("하나. 둘", "하나. 둘."),
+    ("그는 「네」라고 했다", "그는 「네」라고 했다."), ("또 봐요🙂", "또 봐요🙂."),
+    ("안녕하세요.", "안녕하세요."), ("정말?!", "정말?!"), ("잠깐…", "잠깐…"), ("그리고,", "그리고,"),
+    ("「가자!」", "「가자!」"), ("", "")])
+def test_a_text_that_ends_without_a_mark_gets_a_full_stop(value, expected):
+    assert finished(value) == expected
 
 
 def test_shorter_pieces():
-    assert shorter("一つ目、二つ目；三つ目：四つ目，五つ目") == ["一つ目、", "二つ目；", "三つ目：", "四つ目，", "五つ目"]
-    assert shorter("あいうえお") == ["あいう", "えお"]
-    assert shorter("𠮷野家") == ["𠮷野", "家"]
-    assert shorter("あ") == []
+    assert shorter("하나, 둘; 셋: 넷, 다섯") == ["하나,", " 둘;", " 셋:", " 넷,", " 다섯"]
+    assert shorter("가나다라마") == ["가나다", "라마"]
+    assert shorter("가") == []
+
+
+def test_korean_evaluation_metrics():
+    assert character_error_rate("안녕하세요.", "안녕하세요!") == 0.0
+    assert character_error_rate("안녕하세요", "안녕하세여") == pytest.approx(0.2)
+    assert jamo_error_rate("한국어", "한국어") == 0.0
+    assert jamo_error_rate("안녕", "안녕") == 0.0
+    assert jamo_error_rate("한국어", "한구거") == 0.0       # surface reading matches
+    assert phoneme_error_rate(Reader(), "한국어", "한구거") == 0.0
+    assert 0 < jamo_error_rate("안녕하세요", "안녕") <= 1.0

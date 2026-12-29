@@ -1,12 +1,11 @@
 """Text to 24 kHz audio, stage by stage.
 
-    model = load("runs/chibi-tts-small")
-    reader = chibi_tts.text.reader("runs/chibi-yomi-base", "runs/chibi-yomi-words.tsv")
-    wave, utterances = speak(model, reader, "おはようございます。", "yamato")
+    model = load("runs/chibi-tts-ko-small")
+    wave, utterances = speak(model, None, "안녕하세요, 반갑습니다.", "sunhi")
 
-``speak`` cuts the text into sentences, has chibi-yomi read each as layer 1, turns layer 1 into ids and pitch values
-(``model_input``) and runs ``synthesize``, which calls the stages below in order and keeps what each gave. The same
-inputs and seed give the same samples.
+``speak`` cuts the text into sentences, has the Korean reader read each as layer 1, turns layer 1 into ids and
+intonation values (``model_input``) and runs ``synthesize``, which calls the stages below in order and keeps what each
+gave. The same inputs and seed give the same samples.
 """
 import math
 
@@ -15,9 +14,8 @@ from torch import nn
 from torch.nn import functional as F
 
 from . import config as checkpoint
-from . import text as text_processing
 from .model import ChibiTTS, UtteranceTooLong
-from .text import finished, model_input, read, sentences, shorter
+from .text import KoreanReader, finished, model_input, read, sentences, shorter
 
 PEAK = 0.99
 # speak leaves this many tokens of max_tokens unused, as the browser did.
@@ -30,11 +28,13 @@ class NothingToSay(ValueError):
 
 def load(folder, device="cpu"):
     """The model of a checkpoint folder, with its config.json (without the model's fields) as ``model.card``."""
+    from .device import resolve_device
     config, card, weights = checkpoint.load(folder)
     model = ChibiTTS(config)
     model.load_state_dict(weights)
     model.card = card
-    return model.to(device).eval()
+    resolved = resolve_device(device) if str(device).lower() in ("auto", "cuda", "rocm", "mps", "cpu") else device
+    return model.to(resolved).eval()
 
 
 def encode(model, ids, stress, voices, lengths):
@@ -193,12 +193,14 @@ def limit_peak(wave, peak=PEAK):
 def speak(model, reader, text, voice, speed=1.0, pitch_shift=0.0, seed=0, pitch_range=1.0, peak=PEAK):
     """Text of any length: ``(wave, utterances)``, each utterance ``(text, symbols, ids, stress)``.
 
-    A text without a final mark gets 。. Sentences are read one at a time and joined, the n-th with seed ``seed + n``. A
-    sentence too long for the model is cut after commas, then in halves; one with nothing to read is skipped, and
-    ``NothingToSay`` is raised when no sentence could be read. The audio is scaled down to ``peak`` when louder
-    (``None`` keeps it)."""
+    A text without a final mark gets a full stop. Sentences are read one at a time and joined, the n-th with seed
+    ``seed + n``. A sentence too long for the model is cut after commas, then in halves; one with nothing to read is
+    skipped, and ``NothingToSay`` is raised when no sentence could be read. The audio is scaled down to ``peak`` when
+    louder (``None`` keeps it)."""
     if voice not in model.config.voices:
         raise ValueError(f"the model has no voice {voice!r}; it has {', '.join(model.config.voices)}")
+    if reader is None:
+        reader = KoreanReader()
     limit = model.config.max_tokens - TOKEN_MARGIN
     waves, spoken = [], []
 
@@ -233,10 +235,8 @@ def speak(model, reader, text, voice, speed=1.0, pitch_shift=0.0, seed=0, pitch_
 def main(argv=None):
     import argparse
     from pathlib import Path
-    parser = argparse.ArgumentParser(prog="chibi-tts speak", description="Read Japanese text aloud into a WAVE file.")
+    parser = argparse.ArgumentParser(prog="chibi-tts speak", description="Read Korean text aloud into a WAVE file.")
     parser.add_argument("--model", type=Path, required=True, help="the checkpoint folder")
-    parser.add_argument("--yomi", type=Path, required=True, help="the chibi-yomi checkpoint folder")
-    parser.add_argument("--yomi-words", type=Path, required=True, help="chibi-yomi's English word dictionary")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--text")
     source.add_argument("--text-file", type=Path, help="UTF-8 text")
@@ -246,7 +246,7 @@ def main(argv=None):
     parser.add_argument("--pitch-shift", type=float, default=0.0, help="added to log F0 (0.058 is about a semitone)")
     parser.add_argument("--pitch-range", type=float, default=1.0, help="scales pitch movement around the mean")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--device", default="auto", help="auto|cuda|rocm|mps|cpu")
     args = parser.parse_args(argv)
     import soundfile as sf
     model = load(args.model, args.device)
@@ -254,10 +254,9 @@ def main(argv=None):
         parser.error(f"--voice: the model has the voices {', '.join(model.config.voices)}")
     text = args.text if args.text is not None else args.text_file.read_text(encoding="utf-8")
     try:
-        reader = text_processing.reader(args.yomi, args.yomi_words, args.device)
-        wave, spoken = speak(model, reader, text, args.voice, args.speed, args.pitch_shift, args.seed, args.pitch_range)
+        wave, spoken = speak(model, KoreanReader(), text, args.voice, args.speed, args.pitch_shift, args.seed, args.pitch_range)
     except NothingToSay:
-        parser.exit(1, "読める文がなかったので、ファイルは書き出していません。chibi-tts は日本語の文だけを読みます。\n")
+        parser.exit(1, "no sentence of the text had Korean syllables to read; no file was written.\n")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     sf.write(args.output, wave.numpy(), model.config.sample_rate, subtype="FLOAT")
     for _, symbols, _, _ in spoken:

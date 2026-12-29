@@ -1,13 +1,14 @@
 """Add a voice to a trained model from a recording of it.
 
-    chibi-tts add-voice --voice me --reference me.wav --base base/ --work work/me --yomi YOMI --yomi-words WORDS
+    chibi-tts add-voice --voice me --reference me.wav --base base/ --work work/me \
+        --teacher custom --teacher-cmd 'my-ko-tts --text {text} --reference {reference} --output {output}'
 
 1. reference: the teacher's voice from the recording (10 to 30 seconds of one speaker, a voice you may
    use), and two sentences spoken with it into reference/preview-*.wav. ``--stop-after reference``
    stops here, to listen before the rest runs.
-2. texts: ``--sentences`` training sentences of the corpus and ``--held-out`` each for validation and
-   test, in an order fixed by the voice's name. About 670 sentences make an hour of speech.
-3. teacher: the teacher speaks them, every clip is checked to say its text, and failed clips are made again once.
+2. texts: ``--sentences`` training sentences of the Korean corpus and ``--held-out`` each for validation and
+   test, in an order fixed by the voice's name.
+3. teacher: the Korean teacher speaks them, every clip is checked by the CTC aligner, and failed clips are made again once.
 4. data: the new clips with as many of the base's own clips, taken in turn from each of its voices, prepared and
    annotated together, so that the base's voices are not forgotten.
 5. train: the base's training checkpoint fine-tuned for ``--steps`` with the voice added after its
@@ -17,13 +18,6 @@
 
 The base is a folder with last.pt (a training state), model/ (its published checkpoint) and replay/ (clips of its
 voices with manifest.jsonl). Every step keeps what it has written in ``--work``. Ctrl-C stops the run where it is (training first saves its state) with exit status 75; the same command continues it.
-
-Phase noise: a pulse train through a filter repeats the same waveform every period, while a recorded voice changes
-shape a little from one period to the next above about 1 kHz; a voice whose student repeats more than its teacher
-sounds robotic. For every other voiced frame the correlation of one period with the next is measured per band, and the
-median over a voice's test clips is compared. The student reads the clips with the teacher's durations. The chosen
-depth is the smallest at which the student repeats no more than its teacher in the 1-2.5 and 2.5-5 kHz bands; it is a
-starting point for listening, and ``--set`` overrides it.
 """
 import argparse
 import dataclasses
@@ -36,11 +30,12 @@ import torch
 
 from . import config as checkpoint
 from .prepare.dataset import SPLITS, Local, make_teacher_data, read_jsonl, split_manifests, write_jsonl
-from .prepare.teacher import PRECISIONS, TEACHERS
+from .prepare.teacher import TEACHERS
+from .text import layer1
 
 STEPS = ("reference", "texts", "teacher", "data", "train", "model")
 UNFINISHED = 75     # EX_TEMPFAIL: stopped before the end; the same command continues
-PREVIEWS = ("おはよう。今日は少し寒いから、上着を持っていってね。", "明日の会議は、午後三時から第二会議室で行われる予定です。")
+PREVIEWS = ("안녕하세요. 오늘 날씨가 정말 좋네요.", "내일 오전 아홉 시에 회의가 있습니다.")
 CORPUS = Path(__file__).resolve().parent / "corpus" / "texts.jsonl"
 
 
@@ -66,7 +61,7 @@ def choose_replay(rows, counts):
     chosen = []
     for split, count in counts.items():
         by_voice = {}
-        for row in ordered([r for r in rows if r["split"] == split], "chibi-tts"):
+        for row in ordered([r for r in rows if r["split"] == split], "chibi-tts-ko"):
             by_voice.setdefault(row["voice_id"], []).append(row)
         queues = [by_voice[v] for v in sorted(by_voice)]
         taken = 0
@@ -78,48 +73,97 @@ def choose_replay(rows, counts):
     return chosen
 
 
+def validate_corpus(rows=None):
+    """Validate the bundled Korean corpus; returns summary counts and raises ValueError on a bad row."""
+    rows = read_jsonl(CORPUS) if rows is None else list(rows)
+    if not rows:
+        raise ValueError("the corpus is empty")
+    required = ("text_id", "text", "split", "topic", "style", "origin", "source_license")
+    seen_ids, seen_texts, counts, topics, styles = set(), set(), {split: 0 for split in SPLITS}, set(), set()
+    for number, row in enumerate(rows, 1):
+        missing = [key for key in required if not row.get(key)]
+        if missing:
+            raise ValueError(f"corpus row {number} misses {missing}")
+        if row["text_id"] in seen_ids:
+            raise ValueError(f"duplicate text_id {row['text_id']}")
+        if row["text"] in seen_texts:
+            raise ValueError(f"duplicate text {row['text']!r}")
+        if row["split"] not in counts:
+            raise ValueError(f"unknown split {row['split']!r}")
+        if row["source_license"] != "CC0-1.0":
+            raise ValueError(f"corpus row {row['text_id']} is not CC0-1.0")
+        if not any("가" <= char <= "힣" for char in row["text"]):
+            raise ValueError(f"corpus row {row['text_id']} has no Hangul")
+        try:
+            symbols, _ = layer1(row["text"])
+        except ValueError as error:
+            raise ValueError(f"corpus row {row['text_id']} does not read: {error}") from error
+        if not any(symbol.startswith(("L_", "V_", "T_")) for symbol in symbols):
+            raise ValueError(f"corpus row {row['text_id']} has no phones")
+        seen_ids.add(row["text_id"])
+        seen_texts.add(row["text"])
+        counts[row["split"]] += 1
+        topics.add(row["topic"])
+        styles.add(row["style"])
+    if counts["train"] < 220 or counts["validation"] < 16 or counts["test"] < 16:
+        raise ValueError(f"corpus splits are too small for add-voice: {counts}")
+    joined = "\n".join(seen_texts)
+    for marker, name in (("?", "question"), ("!", "exclamation"), (",", "comma")):
+        if marker not in joined:
+            raise ValueError(f"the corpus has no {name}")
+    if not any(char.isdigit() for char in joined):
+        raise ValueError("the corpus has no numbers or dates")
+    if len(topics) < 5 or len(styles) < 3:
+        raise ValueError("the corpus lacks topic or register variety")
+    return {"rows": len(rows), "splits": counts, "topics": len(topics), "styles": len(styles)}
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="chibi-tts add-voice", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(prog="chibi-tts add-voice", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--voice", required=True, help="the new voice's name (letters, digits, - and _)")
     parser.add_argument("--reference", type=Path, action="append", default=[], help="a recording of the voice; repeatable")
-    parser.add_argument("--base", type=Path, required=True, help="the folder of the model to add the voice to "
-                        "(with --modal, its name under chibi-tts/bases/ in the Volume)")
+    parser.add_argument("--base", type=Path, required=True, help="the folder of the model to add the voice to")
     parser.add_argument("--work", type=Path, required=True, help="a folder for this voice's files")
-    parser.add_argument("--yomi", type=Path, required=True, help="the chibi-yomi checkpoint folder that reads the texts "
-                        "(with --modal, a local folder that is uploaded)")
-    parser.add_argument("--yomi-words", type=Path, required=True, help="chibi-yomi's English word dictionary")
-    parser.add_argument("--sentences", type=int, default=700, help="training sentences for the new voice")
-    parser.add_argument("--held-out", type=int, default=24, help="sentences for each of validation and test")
+    parser.add_argument("--sentences", type=int, default=220, help="training sentences for the new voice")
+    parser.add_argument("--held-out", type=int, default=16, help="sentences for each of validation and test")
     parser.add_argument("--steps", type=int, default=1000, help="fine-tuning steps; a larger number later continues the run")
     parser.add_argument("--set", action="append", default=[], metavar="VOICE=RADIANS", help="a voice's phase noise by ear")
     parser.add_argument("--stop-after", choices=STEPS)
     parser.add_argument("--modal", action="store_true", help="run the steps on Modal instead of this computer")
-    parser.add_argument("--teacher", choices=TEACHERS, default="speech.cpp",
-                        help="the teacher on this computer: Irodori-TTS v4.1-Small with speech.cpp on the GPU, or "
-                        "Irodori-TTS v5-Small-MF at 4 steps with irodori-cpu on the CPU")
-    parser.add_argument("--teacher-threads", type=int, help="irodori-cpu's threads (default: every CPU the "
-                        "system reports; fewer run faster when the CPU time is capped below that)")
-    parser.add_argument("--teacher-precision", choices=PRECISIONS, help="irodori-cpu's precision (default f32, the "
-                        "closest to the official model; int8 is about 2.7 times as fast and needs AVX512_VNNI)")
+    parser.add_argument("--teacher", choices=TEACHERS, default="custom",
+                        help="custom|http|edge or a preset (qwen3-tts, cosyvoice, f5-tts) using --teacher-cmd")
+    parser.add_argument("--teacher-cmd", help="command template with {text}, {reference}, {output}, {seed}")
+    parser.add_argument("--teacher-url", help="HTTP teacher endpoint")
+    parser.add_argument("--edge-voice", help="Edge TTS Korean voice name")
+    parser.add_argument("--aligner", choices=("mms", "wav2vec2"), default="mms")
+    parser.add_argument("--aligner-model", help="HuggingFace Korean wav2vec2 CTC model")
+    parser.add_argument("--device", default="auto", help="auto|cuda|rocm|mps|cpu")
+    parser.add_argument("--precision", default="auto", choices=("auto", "bf16", "fp16", "fp32"))
+    parser.add_argument("--compile", action="store_true", help="opt in to torch.compile")
+    parser.add_argument("--asr-backend", default="none",
+                        choices=("none", "faster-whisper", "qwen3-asr", "sensevoice", "command"))
+    parser.add_argument("--asr-model")
+    parser.add_argument("--asr-cmd")
+    parser.add_argument("--skip-asr-check", action="store_true")
     args = parser.parse_args(argv)
     if not args.voice.replace("-", "").replace("_", "").isalnum() or not args.voice.isascii():
         parser.error("--voice may hold letters, digits, - and _ only")
-    if args.modal and args.teacher != "speech.cpp":
-        parser.error("--modal runs the official Irodori-TTS on Modal; --teacher is for this computer")
-    if (args.teacher_threads is not None or args.teacher_precision) and args.teacher != "irodori-cpu":
-        parser.error("--teacher-threads and --teacher-precision are for --teacher irodori-cpu")
     if args.modal:
         from .modal.app import add_voice_on_modal
         add_voice_on_modal(args)
     else:
-        add_voice(args, Local(args.yomi, args.yomi_words, teacher=args.teacher, threads=args.teacher_threads,
-                              precision=args.teacher_precision or "f32"))
+        add_voice(args, Local(device=args.device, teacher=args.teacher, teacher_cmd=args.teacher_cmd,
+                              teacher_url=args.teacher_url, edge_voice=args.edge_voice, aligner=args.aligner,
+                              aligner_model=args.aligner_model, asr_backend=args.asr_backend, asr_model=args.asr_model,
+                              asr_cmd=args.asr_cmd, skip_asr_check=args.skip_asr_check, precision=args.precision,
+                              compile_model=args.compile))
 
 
 def voice_identity(card, voice):
     """The checkpoint identity of the base ``card`` with ``voice`` added."""
     return {"name": f"{card['name']}+{voice}", "version": card["version"], "license": card["license"],
-            "data": card["data"] + [{"name": f"the recording of {voice}", "source": "given to chibi-tts add-voice",
+            "data": card["data"] + [{"name": f"the recording of {voice}", "source": "given to chibi-tts-ko add-voice",
                                      "use": f"the teacher's voice of {voice}"}]}
 
 
@@ -167,7 +211,7 @@ def run_steps(args, backend, log):
                     for n, text in enumerate(PREVIEWS)]
         backend.speak(previews, {voice: voice_file}, reference / "previews")
         for n in range(len(PREVIEWS)):
-            (reference / "previews" / "wav48" / f"preview-{n}.wav").replace(reference / f"preview-{n}.wav")
+            (reference / "previews" / "wav24" / f"preview-{n}.wav").replace(reference / f"preview-{n}.wav")
         log(f"listen to {reference}/preview-*.wav before the rest runs")
     voice_file = backend.make_voice(args.reference, reference)
     done("reference")
@@ -215,8 +259,7 @@ def run_steps(args, backend, log):
     log("phase noise: " + ", ".join(f"{v}={depths.get(v, 0.0):g}" for v in config.voices))
     save_checkpoint(work / "model", set_phase_noise(model, depths), identity, model.step)
     log(f"done: {work / 'model'}\n"
-        f"  chibi-tts speak --model {work / 'model'} --yomi {args.yomi} --yomi-words {args.yomi_words} --voice {voice} "
-        f"--text 'こんにちは。' --output {voice}.wav")
+        f"  chibi-tts speak --model {work / 'model'} --voice {voice} --text '안녕하세요.' --output {voice}.wav")
 
 
 def set_phase_noise(model, depths):

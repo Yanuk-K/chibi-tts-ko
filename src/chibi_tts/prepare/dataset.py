@@ -1,11 +1,11 @@
 """Teacher data for a list of texts: speech, a check that each clip says its text, other seeds for the
 clips that fail, and the features and annotations of the clips that pass.
 
-    chibi-tts prepare dataset --texts texts.jsonl --voice me=me.wav --yomi YOMI --yomi-words WORDS --output data/me
+    chibi-tts prepare dataset --texts texts.jsonl --voice me=me.wav \
+        --teacher custom --teacher-cmd 'my-ko-tts --text {text} --reference {reference} --output {output}' --output data/me
 
-A text row has ``text_id``, ``text`` and ``split``, and may list its ``voices``. chibi-yomi (``--yomi``, its checkpoint
-folder, and ``--yomi-words``, its English word dictionary) reads the texts for the check and the annotations. Each step
-keeps what it has written, so a stopped run continues where it was.
+A text row has ``text_id``, ``text`` and ``split``, and may list its ``voices``. Every step keeps what it has written,
+so a stopped run continues where it was.
 """
 import argparse
 from collections import defaultdict
@@ -118,7 +118,7 @@ def accepted(folder, retries):
 
 
 def split_manifests(rows, folder):
-    """``manifest.<split>.jsonl`` in ``folder`` for ``chibi-tts prepare``, with audio paths relative to it.
+    """``manifest.<split>.jsonl`` in ``folder`` for the features step, with audio paths relative to it.
     ``rows`` give their audio as absolute paths (or paths relative to the current directory)."""
     folder = Path(folder)
     by_split = defaultdict(list)
@@ -138,66 +138,89 @@ CPU_MICRO_BATCH_FRAMES = 2000
 
 
 class Local:
-    """Runs every step on this computer: the teacher with speech.cpp, or with irodori-cpu on the CPU (``teacher``,
-    with ``threads`` and ``precision``), the rest with PyTorch. ``yomi`` and ``words`` are chibi-yomi's checkpoint
-    folder and English word dictionary, which read the texts."""
+    """Runs every step on this computer: the teacher (``teacher``, with ``teacher_cmd`` or ``teacher_url``),
+    Korean CTC aligner (``aligner``, ``aligner_model``), features, annotations and PyTorch training."""
 
-    def __init__(self, yomi, words, log=print, device="cpu", teacher="speech.cpp", threads=None, precision="f32"):
-        self.yomi, self.words, self.log, self.device = Path(yomi), Path(words), log, device
-        self.teacher, self.threads, self.precision = teacher, threads, precision
+    def __init__(self, log=print, device="auto", teacher="custom", teacher_cmd=None, teacher_url=None, edge_voice=None,
+                 aligner="mms", aligner_model=None, asr_backend="none", asr_model=None, asr_cmd=None,
+                 skip_asr_check=False, precision="auto", compile_model=False):
+        self.log, self.device = log, device
+        self.teacher_name, self.teacher_cmd, self.teacher_url, self.edge_voice = teacher, teacher_cmd, teacher_url, edge_voice
+        self.aligner, self.aligner_model = aligner, aligner_model
+        self.asr_backend, self.asr_model, self.asr_cmd = asr_backend, asr_model, asr_cmd
+        self.skip_asr_check, self.precision, self.compile_model = skip_asr_check, precision, compile_model
+        self._teacher = self._recognizer = self._asr = None
 
-    def make_voice(self, references, folder):
-        from .teacher import make_voice
-        voice = Path(folder) / "voice.gguf"
-        if not voice.exists():
-            make_voice(references, voice, self.teacher)
-        return voice
+    def teacher(self):
+        if self._teacher is None:
+            from .teacher import create_teacher
+            self._teacher = create_teacher(self.teacher_name, cmd=self.teacher_cmd, url=self.teacher_url,
+                                           edge_voice=self.edge_voice)
+        return self._teacher
+
+    def recognizer(self):
+        if self._recognizer is None:
+            from .align import make_recognizer
+            from ..device import resolve_device
+            self._recognizer = make_recognizer(self.aligner, self.aligner_model, resolve_device(self.device))
+        return self._recognizer
+
+    def asr(self):
+        if self.skip_asr_check or self.asr_backend in (None, "none"):
+            return None
+        if self._asr is None:
+            from .asr import load_asr
+            self._asr = load_asr(self.asr_backend, self.asr_model, self.asr_cmd, device=self.device)
+        return self._asr
+
+    def make_voice(self, references, folder, voice_id=None):
+        return self.teacher().make_voice([Path(r) for r in references], Path(folder),
+                                         voice_id=voice_id or Path(folder).name)
 
     def speak(self, jobs, voice_files, folder):
         from .teacher import speak
-        return speak(jobs, voice_files, folder, self.log, self.teacher, self.threads, self.precision)
+        return speak(jobs, voice_files, folder, self.teacher(), self.log)
 
     def check(self, manifest, output):
-        from .align import PhoneRecognizer
         from .teacher import check
-        from ..text import reader
-        from ..train import default_device
-        device = default_device() if self.device == "cpu" else self.device
-        return check(manifest, output, PhoneRecognizer(device), reader(self.yomi, self.words), self.log)
+        return check(manifest, output, self.recognizer(), self.log)
 
     def features(self, folder, voices):
         """Features and annotations of ``folder``'s split manifests."""
         from .annotate import annotate
         from .features import prepare
         from ..config import Config
-        from ..text import reader
+        from ..device import resolve_device
         folder = Path(folder)
         config = Config(voices=tuple(voices))
         for split in SPLITS:
             record = folder / "features" / f"{split}.preparation.json"
             if not (record.exists() and json.loads(record.read_text())["complete"]):
                 self.log(f"features: {split}")
-                prepare(folder / f"manifest.{split}.jsonl", folder / "features", split, config)
+                prepare(folder / f"manifest.{split}.jsonl", folder / "features", split, config, device=resolve_device(self.device))
         if not (folder / "annotations" / "summary.json").exists():
-            annotate(folder / "features", folder / "annotations", config, reader(self.yomi, self.words, self.device), self.words,
-                     self.device, self.log)
+            annotate(folder / "features", folder / "annotations", config, aligner=self.aligner,
+                     aligner_model=self.aligner_model, device=self.device, asr=self.asr(), log=self.log)
         return folder / "annotations"
 
     def train(self, run, annotations, config, steps, init_from, identity):
         """``init_from`` with the voices of ``config`` trained on ``annotations`` up to step ``steps`` as the checkpoint
         ``identity``, or the run continued."""
-        from ..train import default_device, main as train
+        from ..train import main as train
+        from ..device import probe_device
         run = Path(run)
-        # On the CPU a step takes several seconds, and a VM may be replaced in the middle of the hours training takes.
         arguments = ["--train", annotations / "train.jsonl", "--validation", annotations / "validation.jsonl", "--output", run,
-                     "--steps", steps, "--save-every", 100]
+                     "--steps", steps, "--save-every", 100, "--device", self.device, "--precision", self.precision]
+        if self.compile_model:
+            arguments.append("--compile")
         if (run / "last.pt").exists():
             arguments += ["--resume", run / "last.pt"]
         else:
             (run.parent / "run-config.json").write_text(json.dumps(config.to_dict(), indent=1))
             (run.parent / "identity.json").write_text(json.dumps(identity, ensure_ascii=False, indent=1))
             arguments += ["--init-from", init_from, "--config", run.parent / "run-config.json", "--identity", run.parent / "identity.json"]
-            if default_device() == "cpu":
+            profile = probe_device(self.device)
+            if profile.device == "cpu":
                 (run.parent / "recipe.json").write_text(json.dumps({"micro_batch_frames": CPU_MICRO_BATCH_FRAMES}))
                 arguments += ["--recipe", run.parent / "recipe.json"]
         train([str(a) for a in arguments])
@@ -238,27 +261,45 @@ def make_teacher_data(rows, voice_files, folder, backend, log=print):
 
 def build(texts, voices, output, backend, log=print):
     """The whole dataset of ``texts`` in ``output``. ``voices`` maps each voice to a recording of it, or to
-    a voice file the backend made earlier (.gguf on this computer, .pt on Modal)."""
+    a voice descriptor file made earlier."""
     output = Path(output)
-    voice_files = {name: Path(path) if Path(path).suffix in (".gguf", ".pt") else backend.make_voice([path], output / "voices" / name)
-                   for name, path in voices.items()}
+    voice_files = {}
+    for name, path in voices.items():
+        path = Path(path)
+        if path.suffix in (".gguf", ".pt", ".json"):
+            voice_files[name] = path
+        else:
+            voice_files[name] = backend.make_voice([path], output / "voices" / name)
     manifest = make_teacher_data(read_jsonl(texts), voice_files, output / "teacher", backend, log)
     split_manifests([{**row, "audio": str(manifest.parent / row["audio"])} for row in read_jsonl(manifest)], output)
     annotations = backend.features(output, list(voices))
     summary = json.loads((annotations / "summary.json").read_text())
-    log(json.dumps({split: summary["splits"][split]["accepted_by_voice"] for split in SPLITS}))
+    log(json.dumps({split: summary["splits"][split]["accepted_by_voice"] for split in SPLITS}, ensure_ascii=False))
     return annotations
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="chibi-tts prepare dataset", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser = argparse.ArgumentParser(prog="chibi-tts prepare dataset", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--texts", type=Path, required=True, help="JSONL of text_id, text and split")
     parser.add_argument("--voice", action="append", required=True, metavar="NAME=FILE",
-                        help="a voice: a recording of it (WAVE, 10 to 30 s), or a voice file made earlier")
-    parser.add_argument("--yomi", type=Path, required=True, help="the chibi-yomi checkpoint folder that reads the texts")
-    parser.add_argument("--yomi-words", type=Path, required=True, help="chibi-yomi's English word dictionary")
-    parser.add_argument("--output", type=Path, required=True,
-                        help="the dataset's folder (with --modal, chibi-tts/datasets/<its name> in the Volume)")
+                        help="a voice: a Korean recording (10 to 30 s) or a voice descriptor JSON")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--teacher", default="custom",
+                        help="custom|http|edge|qwen3-tts|cosyvoice|f5-tts or module:factory")
+    parser.add_argument("--teacher-cmd", help="command template with {text}, {reference}, {output}, {seed}")
+    parser.add_argument("--teacher-url", help="HTTP teacher endpoint")
+    parser.add_argument("--edge-voice", help="Edge TTS Korean voice, e.g. ko-KR-SunHiNeural")
+    parser.add_argument("--aligner", choices=("mms", "wav2vec2"), default="mms")
+    parser.add_argument("--aligner-model", help="HuggingFace Korean wav2vec2 CTC model")
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--precision", default="auto", choices=("auto", "bf16", "fp16", "fp32"))
+    parser.add_argument("--compile", action="store_true", help="opt in to torch.compile")
+    parser.add_argument("--asr-backend", default="none",
+                        choices=("none", "faster-whisper", "qwen3-asr", "sensevoice", "command"))
+    parser.add_argument("--asr-model")
+    parser.add_argument("--asr-cmd")
+    parser.add_argument("--skip-asr-check", action="store_true")
     parser.add_argument("--modal", action="store_true", help="run the steps on Modal instead of this computer")
     args = parser.parse_args(argv)
     voices = {}
@@ -271,6 +312,9 @@ def main(argv=None):
         from ..modal.app import dataset_on_modal
         return dataset_on_modal(args, voices)
     started = time.time()
-    build(args.texts, voices, args.output, Local(args.yomi, args.yomi_words),
-          lambda message: print(f"[{time.time() - started:7.1f}s] {message}", flush=True))
-
+    backend = Local(lambda message: print(f"[{time.time() - started:7.1f}s] {message}", flush=True),
+                    device=args.device, teacher=args.teacher, teacher_cmd=args.teacher_cmd, teacher_url=args.teacher_url,
+                    edge_voice=args.edge_voice, aligner=args.aligner, aligner_model=args.aligner_model,
+                    asr_backend=args.asr_backend, asr_model=args.asr_model, asr_cmd=args.asr_cmd,
+                    skip_asr_check=args.skip_asr_check, precision=args.precision, compile_model=args.compile)
+    build(args.texts, voices, args.output, backend, backend.log)

@@ -3,30 +3,38 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "chibi-tts"
-version = "0.1.0"
-description = "A small Japanese speech synthesizer: text to 24 kHz audio, with chibi-yomi deciding readings and accents"
+name = "chibi-tts-ko"
+version = "0.2.0"
+description = "A small Korean speech synthesizer: text to 24 kHz audio with pure-Python Korean G2P and positional Jamo tokens"
 readme = "README.md"
-authors = [{ name = "Sakasegawa" }, { name = "Muhammed Nazeem" }]
+authors = [{ name = "Sakasegawa" }, { name = "Muhammed Nazeem" }, { name = "Yanuk-K" }]
 license = "Apache-2.0"
 requires-python = ">=3.11"
-dependencies = ["torch>=2.4,<3", "numpy>=1.24,<3", "soundfile>=0.12,<1", "safetensors>=0.4", "chibi-yomi"]
+dependencies = ["torch>=2.4,<2.11", "numpy>=1.24,<3", "soundfile>=0.12,<1", "safetensors>=0.4"]
 
 [project.optional-dependencies]
-# Teacher data, features, annotations and adding a voice.
-data = ["librosa>=0.10.2,<1", "torchfcpe>=0.0.4", "transformers>=4.40,<5", "torchaudio>=2.1,<3", "scipy>=1.10,<2",
-        "huggingface-hub>=0.34,<2"]
+# Teacher data, Korean aligners, features, annotations and adding a voice.
+data = ["librosa>=0.10.2,<1", "torchfcpe>=0.0.4", "transformers>=4.40,<5", "torchaudio>=2.1,<2.11", "scipy>=1.10,<2",
+        "huggingface-hub>=0.34,<2", "numba>=0.60", "llvmlite>=0.43"]
 modal = ["modal>=1.6"]
 evaluate = ["faster-whisper>=1.0,<2", "librosa>=0.10.2,<1", "scipy>=1.10,<2"]
+edge = ["edge-tts>=6.1"]
 
 [project.scripts]
 chibi-tts = "chibi_tts.cli:main"
+chibi-tts-ko = "chibi_tts.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "chibi-tts[data,modal]"]
+dev = ["pytest>=8", "chibi-tts-ko[data,modal]"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.uv.sources]
-chibi-yomi = { git = "https://github.com/simulacra-inc/chibi-yomi.git" }
+torch = { index = "pytorch-cpu" }
+torchaudio = { index = "pytorch-cpu" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

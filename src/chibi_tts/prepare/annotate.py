@@ -1,9 +1,8 @@
-"""Annotations of prepared clips: tokens, pitch values and durations from forced alignment.
+"""Annotations of prepared clips: tokens, intonation classes and durations from Korean forced alignment.
 
-The texts are read by chibi-yomi (layer 1, devoiced by rule). Writes annotations.json (identity and completion),
-phonemes.jsonl (the reading of each text), raw/ (a journal of alignments, so a stopped run continues), <split>.jsonl
-(accepted clips) and <split>.rejected.jsonl (rejected clips with reasons). A change of front end, aligner, settings or
-inputs changes the identity, and then the annotations need a new folder.
+Writes annotations.json (identity and completion), phonemes.jsonl (the reading of each text), raw/ (a journal of
+alignments, so a stopped run continues), <split>.jsonl (accepted clips) and <split>.rejected.jsonl (rejected clips
+with reasons). Optional Korean ASR verification (``asr``) rejects clips whose transcript differs from the text.
 """
 from collections import Counter
 import hashlib
@@ -12,25 +11,24 @@ from pathlib import Path
 
 import torch
 
-from .align import ALIGNER_MODEL, AlignmentSettings, PhoneRecognizer, align_utterance
+from .align import ALIGNER_CHOICES, ALIGNMENT_VERSION, AlignmentSettings, align_utterance, make_recognizer
 from ..config import digest
 from .dataset import append, atomic_json, file_hash, recover
-from ..text import annotation_identity, model_input, read
+from ..device import resolve_device
+from ..text import (PROSODY, LAYOUT, annotation_identity, character_error_rate, jamo_error_rate, layer1, model_input)
 
-# 5: the texts are read by chibi-yomi instead of Haqumei.
-ANNOTATION_VERSION = 5
+ANNOTATION_VERSION = 6
 SPLITS = ("train", "validation", "test")
-# A clip is rejected beyond these: a weak alignment, a misread word (weak phonemes in a row), low confidence, a phoneme
-# too long, vowels the pitch tracker hears unvoiced, or a speaking rate no one speaks at.
 LIMITS = {"max_weak_phone_fraction": 0.25, "max_weak_run": 2, "min_token_probability": 0.5, "max_phone_frames": 70,
           "min_vowel_voiced": 0.5, "min_phones_per_second": 4.0, "max_phones_per_second": 30.0}
+ASR_LIMITS = {"max_cer": 0.15, "max_per": 0.25}
 
 
 def load_acoustic_rows(features, split, config):
-    metadata = features / (split + ".preparation.json")
+    metadata = Path(features) / (split + ".preparation.json")
     if not metadata.exists() or not json.loads(metadata.read_text()).get("complete"):
         raise ValueError(f"acoustic preparation for {split} is missing or incomplete")
-    rows = [json.loads(line) for line in (features / (split + ".jsonl")).read_text(encoding="utf-8").split("\n") if line.strip()]
+    rows = [json.loads(line) for line in (Path(features) / (split + ".jsonl")).read_text(encoding="utf-8").split("\n") if line.strip()]
     for row in rows:
         if row.get("acoustic") != config.acoustic_fingerprint:
             raise ValueError("the features were prepared with other acoustic settings")
@@ -43,13 +41,13 @@ def text_key(text):
     return hashlib.sha256(text.strip().encode()).hexdigest()
 
 
-def front_end(reader, words):
+def front_end():
     """What read the texts: a record in the annotations' identity."""
-    card = reader.config
-    return {"model": card["model"], "name": card["name"], "version": card["version"], "config": digest(card), "words": file_hash(words)}
+    return {"name": "chibi-tts-ko-g2p", "layout": LAYOUT, "prosody": PROSODY,
+            "identity": digest(annotation_identity())}
 
 
-def phonemize_texts(rows, cache, reader, log=print):
+def phonemize_texts(rows, cache, log=print):
     """{text hash: (symbols, ids, stress)} of every text, or the reason it could not be read; journaled in ``cache``."""
     known = {}
     for record in recover(cache):
@@ -65,12 +63,10 @@ def phonemize_texts(rows, cache, reader, log=print):
         with cache.open("a", encoding="utf-8") as stream:
             for count, (key, text) in enumerate(todo.items(), 1):
                 try:
-                    layer = read(reader, text)
-                    if layer is None:
-                        raise ValueError("nothing to read")
+                    layer = layer1(text)
                     known[key] = model_input(*layer)
                     record = {"text_hash": key, "symbols": list(layer[0]), "stress": list(layer[1])}
-                except ValueError as error:
+                except (ValueError, RuntimeError) as error:
                     known[key] = f"unreadable: {error}"
                     record = {"text_hash": key, "error": known[key]}
                 append(stream, record, sync=count == len(todo))
@@ -96,10 +92,23 @@ def gate(qc, limits=LIMITS):
     return reasons
 
 
+def check_asr(row, item, asr, limits=ASR_LIMITS, sample_rate=24000):
+    """ASR verification of one clip; returns ``(reasons, record)``."""
+    transcript = asr.transcribe(item["wave"].numpy(), sample_rate)
+    cer = character_error_rate(row["text"], transcript)
+    per = jamo_error_rate(row["text"], transcript)
+    reasons = []
+    if cer > limits["max_cer"] or per > limits["max_per"]:
+        reasons.append("asr_mismatch")
+    return reasons, {"transcript": transcript, "cer": round(cer, 4), "per": round(per, 4)}
+
+
 def align_split(features, rows, phonemes, recognizer, config, settings, journal, log):
-    """Alignments of one split, journaled per clip: {id: record}. Clips whose text could not be read are not aligned."""
+    """Alignments of one split, journaled per clip: {id: record}. Text that could not be read is not aligned."""
     done = {record["id"]: record for record in recover(journal)}
     pending = [row for row in rows if row["id"] not in done and not isinstance(phonemes[row["text_hash"]], str)]
+    if not pending:
+        return done
     log(f"aligning {journal.stem}: {len(pending)} pending, {len(done)} done")
     with journal.open("a", encoding="utf-8") as stream:
         for count, row in enumerate(pending, 1):
@@ -119,17 +128,20 @@ def align_split(features, rows, phonemes, recognizer, config, settings, journal,
     return done
 
 
-def annotate(features, output, config, reader, words, device, log=print):
-    """Annotate the prepared clips of ``features`` into ``output``; returns the summary. ``reader`` is chibi-yomi's,
-    with the English word dictionary ``words``."""
+def annotate(features, output, config, *, aligner="mms", aligner_model=None, device="auto", asr=None,
+             limits=LIMITS, asr_limits=ASR_LIMITS, log=print):
+    """Annotate the prepared clips of ``features`` into ``output``; returns the summary."""
     features, output = Path(features), Path(output)
     settings = AlignmentSettings()
     rows = {split: load_acoustic_rows(features, split, config) for split in SPLITS}
-    recognizer = PhoneRecognizer(device)
+    resolved = resolve_device(device)
+    recognizer = make_recognizer(aligner, aligner_model, resolved)
     identity = {
-        "annotation_version": ANNOTATION_VERSION, "acoustic": config.acoustic_fingerprint, "input": annotation_identity(),
-        "front_end": front_end(reader, words), "aligner": {"model": ALIGNER_MODEL, "revision": recognizer.revision},
-        "alignment": settings.to_dict(), "limits": LIMITS, "dataset_revision": features.resolve().parent.name,
+        "annotation_version": ANNOTATION_VERSION, "acoustic": config.acoustic_fingerprint,
+        "input": annotation_identity(), "front_end": front_end(),
+        "aligner": recognizer.identity(), "alignment": {**settings.to_dict(), "actual_aligner": recognizer.model_id},
+        "limits": limits, "asr": getattr(asr, "name", None), "asr_limits": asr_limits if asr is not None else None,
+        "dataset_revision": features.resolve().parent.name,
         "sources": {split: file_hash(features / (split + ".jsonl")) for split in SPLITS},
     }
     fingerprint = digest(identity)
@@ -139,14 +151,14 @@ def annotate(features, output, config, reader, words, device, log=print):
         raise ValueError(f"{output} holds annotations of another front end, aligner, settings or inputs; annotate into a new folder")
     atomic_json(metadata_path, {"identity": identity, "fingerprint": fingerprint, "complete": False})
     (output / "raw").mkdir(exist_ok=True)
-    phonemes = phonemize_texts([row for split in SPLITS for row in rows[split]], output / "phonemes.jsonl", reader, log=log)
+    phonemes = phonemize_texts([row for split in SPLITS for row in rows[split]], output / "phonemes.jsonl", log=log)
     hashes = {split: {row["text_hash"] for row in rows[split]} for split in SPLITS}
     for i, a in enumerate(SPLITS):
         for b in SPLITS[i + 1:]:
             if hashes[a] & hashes[b]:
                 raise ValueError(f"the same sentence is in both {a} and {b}")
-    raw = {split: align_split(features, rows[split], phonemes, recognizer, config, settings, output / "raw" / (split + ".jsonl"), log)
-           for split in SPLITS}
+    raw = {split: align_split(features, rows[split], phonemes, recognizer, config, settings,
+                              output / "raw" / (split + ".jsonl"), log) for split in SPLITS}
     summary = {}
     for split in SPLITS:
         accepted, rejected = [], []
@@ -157,18 +169,28 @@ def annotate(features, output, config, reader, words, device, log=print):
             if record is not None and not record["ok"]:
                 reasons = [record["reason"]]
             elif record is not None:
-                reasons = gate(record["qc"])
+                reasons = gate(record["qc"], limits)
+            asr_record = None
+            if not reasons and asr is not None:
+                item = torch.load(features / row["path"], map_location="cpu", weights_only=True)
+                asr_reasons, asr_record = check_asr(row, item, asr, asr_limits, config.sample_rate)
+                reasons = asr_reasons
             if reasons:
                 rejected.append({"id": row["id"], "speaker": row["speaker"], "text": row["text"], "reasons": reasons})
                 continue
             symbols, ids, stress = result
             if sum(record["durations"]) != row["frames"] or len(record["durations"]) != len(ids):
                 raise RuntimeError(f"durations of {row['id']} do not match its frames and tokens")
-            accepted.append({"id": row["id"], "split": split, "speaker": row["speaker"], "text": row["text"], "text_hash": row["text_hash"],
-                             "path": row["path"], "frames": row["frames"], "symbols": " ".join(symbols), "tokens": list(ids),
-                             "stress": list(stress), "durations": record["durations"], "qc": record["qc"],
-                             "provenance": {**row.get("provenance", {}), "dataset_revision": identity["dataset_revision"]},
-                             "acoustic": config.acoustic_fingerprint, "input": annotation_identity(), "annotation": fingerprint})
+            out_row = {"id": row["id"], "split": split, "speaker": row["speaker"], "text": row["text"],
+                       "text_hash": row["text_hash"], "path": row["path"], "frames": row["frames"],
+                       "symbols": " ".join(symbols), "tokens": list(ids), "stress": list(stress),
+                       "durations": record["durations"], "qc": record["qc"],
+                       "provenance": {**row.get("provenance", {}), "dataset_revision": identity["dataset_revision"]},
+                       "acoustic": config.acoustic_fingerprint, "input": annotation_identity(),
+                       "annotation": fingerprint}
+            if asr_record is not None:
+                out_row["asr"] = asr_record
+            accepted.append(out_row)
         for name, payload in ((split + ".jsonl", accepted), (split + ".rejected.jsonl", rejected)):
             temporary = output / (name + ".tmp")
             temporary.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in payload), encoding="utf-8")

@@ -29,6 +29,8 @@ import torch
 from . import config as checkpoint
 from .config import Config, source
 from .data import AnnotatedDataset, BucketSampler, collate, split_batch
+from .device import (PRECISION_CHOICES, describe, enable_compile, precision_dtype, probe_device,
+                     resolve_precision)
 from .losses import WEIGHTS, Discriminators, TrainingSystem, accumulate_step, optimize_step
 from .model import ChibiTTS
 from .text import annotation_identity
@@ -162,9 +164,8 @@ def validate(system, dataset, indices, device, weights, batch_size=8):
 
 
 def default_device():
-    if torch.cuda.is_available():
-        return "cuda"
-    return "mps" if torch.backends.mps.is_available() else "cpu"
+    """Resolved device string for the current machine (``cuda`` on NVIDIA and ROCm HIP)."""
+    return probe_device("auto").device
 
 
 def checkpoint_main(argv=None):
@@ -172,10 +173,17 @@ def checkpoint_main(argv=None):
                                      "with the identity of its run.")
     parser.add_argument("state", type=Path, help="a training state, such as runs/x/last.pt")
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--int4", action="store_true", help="also write a packed int4 export (model.int4.safetensors)")
     args = parser.parse_args(argv)
     state = read_state(args.state)
-    save_checkpoint(args.folder, model_from_state(args.state), state["identity"], state["step"])
-    print(f"wrote {args.folder}: step {state['step']}")
+    model = model_from_state(args.state)
+    save_checkpoint(args.folder, model, state["identity"], state["step"])
+    message = f"wrote {args.folder}: step {state['step']}"
+    if args.int4:
+        from .quantize import save_int4
+        path = save_int4(args.folder, model.state_dict())
+        message += f", int4 {path.stat().st_size / 1e6:.2f} MB"
+    print(message)
 
 
 def main(argv=None):
@@ -191,7 +199,14 @@ def main(argv=None):
     parser.add_argument("--resume", type=Path, help="continue a run exactly (same recipe, data and configuration)")
     parser.add_argument("--steps", type=int, default=100000)
     parser.add_argument("--recipe", type=Path, help="JSON changing keys of the recipe, for small runs")
-    parser.add_argument("--device", default=default_device())
+    parser.add_argument("--device", default="auto", help="auto|cuda|rocm|mps|cpu (ROCm uses cuda/HIP under the hood)")
+    parser.add_argument("--precision", default="auto", choices=PRECISION_CHOICES,
+                        help="auto picks bf16 on gfx1151/ROCm and CUDA when supported, else fp32")
+    parser.add_argument("--compile", action="store_true", help="opt in to torch.compile (off by default)")
+    parser.add_argument("--num-workers", type=int, default=None,
+                        help="preload/data worker count; ROCm/unified-memory APUs default to 0")
+    parser.add_argument("--pin-memory", action=argparse.BooleanOptionalAction, default=None,
+                        help="pin host batches; disabled by default on ROCm/unified-memory APUs")
     parser.add_argument("--max-seconds", type=float, default=math.inf, help="save and stop after this long")
     parser.add_argument("--save-every", type=int, default=SAVE_EVERY, help="steps between saved states (each saves "
                         "last.pt after a validation)")
@@ -213,10 +228,17 @@ def main(argv=None):
 
 
 def train(args):
+    profile = probe_device(args.device)
+    device = profile.device
+    precision = resolve_precision(args.precision, device, profile)
+    amp_dtype = precision_dtype(precision) if precision != "fp32" else None
+    amp_device = "cuda" if device.startswith("cuda") else device
+    num_workers = profile.num_workers if getattr(args, "num_workers", None) is None else args.num_workers
+    pin_memory = profile.pin_memory if getattr(args, "pin_memory", None) is None else args.pin_memory
     if args.resume:
-        state = read_state(args.resume, args.device)
+        state = read_state(args.resume, "cpu")
     elif args.init_from:
-        state = read_state(args.init_from, args.device)
+        state = read_state(args.init_from, "cpu")
     else:
         state = None
     if args.config:
@@ -227,9 +249,14 @@ def train(args):
         c = Config.from_dict(state["config"])
     recipe = dict(state["recipe"]) if args.resume else {**RECIPE, **(read_json(args.recipe, RECIPE) if args.recipe else {})}
     torch.manual_seed(recipe["seed"])
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    cuda = str(args.device).startswith("cuda")
+    if device.startswith("cuda") and not profile.is_rocm:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        if torch.backends.cudnn.is_available():
+            torch.backends.cudnn.allow_tf32 = True
+    elif device.startswith("cuda") and profile.is_rocm:
+        # ROCm's TF32 flags are not a gfx1151 path; the default fp32 matmul plus bf16 autocast are stable.
+        pass
+    cuda = device.startswith("cuda")
     training, validation = AnnotatedDataset(args.train, c), AnnotatedDataset(args.validation, c)
     check_leakage(training, validation)
     if training.annotation != validation.annotation:
@@ -238,11 +265,14 @@ def train(args):
         raise FileExistsError(f"{args.output} is not empty; use --resume or a new directory")
     pool = list(range(len(training)))
     validation_indices = balanced_indices(validation, recipe["validation_size"])
-    training.preload(pool)
-    validation.preload(validation_indices)
-    system, critics = TrainingSystem(c).to(args.device), Discriminators().to(args.device)
+    training.preload(pool, workers=max(8, int(num_workers or 0)))
+    validation.preload(validation_indices, workers=max(8, int(num_workers or 0)))
+    system, critics = TrainingSystem(c).to(device), Discriminators().to(device)
+    if getattr(args, "compile", False):
+        enable_compile(system.model, log=lambda message: print(json.dumps({"compile": message}), flush=True))
     optimizer = torch.optim.AdamW(system.parameters(), lr=recipe["learning_rate"], betas=(0.8, 0.99), weight_decay=0.01)
     critic_optimizer = torch.optim.AdamW(critics.parameters(), lr=recipe["learning_rate"], betas=(0.8, 0.99), weight_decay=0.0)
+    scaler = torch.amp.GradScaler("cuda", enabled=(precision == "fp16")) if precision == "fp16" else None
     sampler = BucketSampler(training.lengths, recipe["batch_frames"], recipe["max_batch"], recipe["seed"])
     fingerprints = [training.fingerprint, validation.fingerprint]
     step = 0
@@ -253,6 +283,8 @@ def train(args):
         critics.load_state_dict(state["critics"])
         optimizer.load_state_dict(state["optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
+        if scaler is not None and state.get("scaler") is not None:
+            scaler.load_state_dict(state["scaler"])
         sampler.load_state(state["sampler"])
         torch.set_rng_state(state["torch_rng"].cpu())
         if cuda and state["cuda_rng"] is not None:
@@ -281,14 +313,17 @@ def train(args):
     (args.output / "config.json").write_text(json.dumps(c.to_dict(), indent=2) + "\n")
     (args.output / "recipe.json").write_text(json.dumps({**recipe, "annotation": training.annotation, "train_utterances": len(pool),
                                                          "datasets": fingerprints}, indent=2) + "\n")
-    print(json.dumps({"parameters": sum(p.numel() for p in system.model.parameters()), "train_utterances": len(pool),
-                      "start_step": step, "device": str(args.device), "from": str(args.init_from or args.resume or "")}), flush=True)
+    header = {"parameters": sum(p.numel() for p in system.model.parameters()), "train_utterances": len(pool),
+              "start_step": step, "from": str(args.init_from or args.resume or "")}
+    header.update(describe(profile, precision, compiled=bool(getattr(args, "compile", False)), num_workers=num_workers,
+                           pin_memory=pin_memory))
+    print(json.dumps(header), flush=True)
 
     def save(record):
         # Validation draws random numbers; the run goes on from the state before it, so that where it stops does not
         # change what it learns.
         rng, cuda_rng = torch.get_rng_state(), torch.cuda.get_rng_state_all() if cuda else None
-        record.update(validate(system, validation, validation_indices, args.device, recipe["weights"]))
+        record.update(validate(system, validation, validation_indices, device, recipe["weights"]))
         torch.set_rng_state(rng)
         if cuda:
             torch.cuda.set_rng_state_all(cuda_rng)
@@ -296,7 +331,8 @@ def train(args):
                      "annotation": training.annotation, "step": step, "datasets": fingerprints, "recipe": recipe,
                      "system": system.state_dict(), "critics": critics.state_dict(), "optimizer": optimizer.state_dict(),
                      "critic_optimizer": critic_optimizer.state_dict(), "sampler": sampler.state(), "torch_rng": rng,
-                     "cuda_rng": cuda_rng}, args.output / "last.pt")
+                     "cuda_rng": cuda_rng, "scaler": scaler.state_dict() if scaler is not None else None},
+                    args.output / "last.pt")
 
     start = time.monotonic()
     system.train()
@@ -312,11 +348,13 @@ def train(args):
         while step < args.steps:
             parts = split_batch(sampler.next(), training.lengths, recipe.get("micro_batch_frames"))
             if len(parts) == 1:
-                batch = collate([training[pool[i]] for i in parts[0]], args.device)
-                metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe)
+                batch = collate([training[pool[i]] for i in parts[0]], device)
+                metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe,
+                                        amp_dtype=amp_dtype, amp_device=amp_device, scaler=scaler)
             else:
-                batches = [collate([training[pool[i]] for i in part], args.device) for part in parts]
-                metrics = accumulate_step(system, critics, optimizer, critic_optimizer, batches, step, recipe)
+                batches = [collate([training[pool[i]] for i in part], device) for part in parts]
+                metrics = accumulate_step(system, critics, optimizer, critic_optimizer, batches, step, recipe,
+                                          amp_dtype=amp_dtype, amp_device=amp_device, scaler=scaler)
             step += 1
             for key, value in metrics.items():
                 window[key] += value
@@ -332,6 +370,9 @@ def train(args):
                 record.update(step=step, elapsed_seconds=elapsed, steps_per_second=window_steps / seconds,
                               audio_seconds_per_second=window["frames"] * c.hop / c.sample_rate / seconds,
                               learning_rate=optimizer.param_groups[0]["lr"])
+                if cuda:
+                    record["gpu_memory_mb"] = round(torch.cuda.memory_allocated() / (1024 * 1024), 1)
+                    record["gpu_max_memory_mb"] = round(torch.cuda.max_memory_allocated() / (1024 * 1024), 1)
                 if keep:
                     save(record)
                 with (args.output / "metrics.jsonl").open("a") as stream:
