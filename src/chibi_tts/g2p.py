@@ -209,6 +209,9 @@ def native_korean(number, before_counter=True):
 
 
 def _decimal_korean(text):
+    parts = text.split(".")
+    if len(parts) > 2:
+        return "점".join(sino_korean(int(part)) for part in parts)
     whole, _, fraction = text.partition(".")
     if not fraction:
         return sino_korean(int(whole))
@@ -231,7 +234,10 @@ _UNIT_READINGS = {
     "mah": "밀리암페어시", "w": "와트", "v": "볼트", "a": "암페어", "m": "미터",
 }
 _COUNTER_KEYS = tuple(sorted(set(_NATIVE_COUNTERS + _SINO_COUNTERS + tuple(_UNIT_READINGS)), key=len, reverse=True))
-_NUMBER_RE = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)(\s*)([%℃°]|°C|[A-Za-z]+|[\uac00-\ud7a3]+)?")
+_DATE_RE = re.compile(
+    r"(?<!\d)(\d{4})\s*([.\-/])\s*(0?[1-9]|1[0-2])\s*\2\s*(0?[1-9]|[12]\d|3[01])(?!\d)"
+)
+_NUMBER_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)*)(?!\d)(\s*)([%℃°]|°C|[A-Za-z]+|[\uac00-\ud7a3]+)?")
 
 _LETTER_NAMES = {
     "a": "에이", "b": "비", "c": "씨", "d": "디", "e": "이", "f": "에프", "g": "지", "h": "에이치",
@@ -252,6 +258,17 @@ _OPENING = "「『（(【〈《“‘"
 _CLOSING = "」』）)】〉》”’"
 _STRAY = "\"'[]{}<>"
 _TRAILING_MARKS = (".", "!", "?", "…", ",", "。", "！", "？")
+
+
+def _date_korean(match):
+    year, month, day = int(match.group(1)), int(match.group(3)), int(match.group(4))
+    if month == 6:
+        month_text = "유"
+    elif month == 10:
+        month_text = "시"
+    else:
+        month_text = sino_korean(month)
+    return f"{sino_korean(year)}년 {month_text}월 {sino_korean(day)}일"
 
 
 def _expand_number(match):
@@ -284,14 +301,20 @@ def normalize(text):
     text = unicodedata.normalize("NFC", text).translate(_FULLWIDTH)
     for source, target in _PUNCT_MAP.items():
         text = text.replace(source, target)
+    # Dates must be recognized before the negative-sign rewrite and before decimal grouping.
+    text = _DATE_RE.sub(_date_korean, text)
     text = re.sub(r"\.{2,}|…+", "…", text)
     text = re.sub(r"(?<=\d),(?=\d)", "", text)
     text = re.sub(r"-(?=\d)", "마이너스 ", text)
     text = _NUMBER_RE.sub(_expand_number, text)
     out = []
     for char in text:
-        if is_hangul(char) or char.isdigit() or char in " ,.!?…":
+        if is_hangul(char):
             out.append(char)
+        elif char in " ,.!?…":
+            out.append(char)
+        elif char.isdigit():
+            raise ValueError(f"unexpanded digit in normalized text: {text!r}")
         elif char.lower() in _LETTER_NAMES:
             out.append(_LETTER_NAMES[char.lower()])
         elif char in _SYMBOL_WORDS:

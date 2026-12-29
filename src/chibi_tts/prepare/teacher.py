@@ -1,9 +1,10 @@
 """Pluggable Korean TTS teacher: synthesize corpus sentences, optionally from a reference recording, and verify clips.
 
 Built-in teachers:
-- ``custom`` (and presets ``qwen3-tts``, ``cosyvoice``, ``f5-tts``): run a local command template. Placeholders
-  ``{text}``, ``{output}``, ``{voice}``, ``{reference}``, ``{references}``, ``{voice_id}`` and ``{seed}`` are shell
-  quoted; the same values are in ``CHIBI_TTS_*`` environment variables. The command writes a WAV file to ``{output}``.
+- ``custom`` (and presets ``qwen3-tts``, ``cosyvoice``, ``f5-tts``): run a local command template parsed once with
+  ``shlex.split`` and executed without a shell. Placeholders ``{text}``, ``{output}``, ``{voice}``, ``{reference}``,
+  ``{references}``, ``{voice_id}`` and ``{seed}`` are substituted in a single pass per argv token; the same values are
+  in ``CHIBI_TTS_*`` environment variables. The command writes a WAV file to ``{output}``.
 - ``http``: POST JSON to a local teacher server and receive WAV bytes (or base64 audio / a local path).
 - ``edge``: Microsoft Edge TTS, a non-cloning Korean multi-voice baseline (needs the optional ``edge-tts`` package).
 
@@ -11,9 +12,11 @@ Clips are checked with the Korean CTC aligner: the expected Jamo tokens are alig
 confidence gate rejects clips that do not match the text. ``--skip-asr-check`` is for verified studio corpora.
 """
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -75,6 +78,9 @@ def _read_descriptor(path):
     return {"references": [str(path.resolve())]} if path.exists() else {"references": []}
 
 
+_PLACEHOLDER_RE = re.compile(r"\{(text|output|voice|seed|reference|references|voice_id)\}")
+
+
 class CustomCommandTeacher(Teacher):
     """A command-line Korean TTS model (CosyVoice, Qwen3-TTS, F5-TTS, Fish Speech, ...)."""
 
@@ -83,6 +89,12 @@ class CustomCommandTeacher(Teacher):
             raise ValueError("--teacher custom needs --teacher-cmd "
                              "(for example: --teacher-cmd 'my-tts --text {text} --reference {reference} --output {output}')")
         self.cmd = str(cmd)
+        try:
+            self.argv_template = tuple(shlex.split(self.cmd))
+        except ValueError as error:
+            raise ValueError(f"invalid --teacher-cmd template: {error}") from error
+        if not self.argv_template:
+            raise ValueError("--teacher-cmd needs a command")
         self.name = f"{name}:command"
 
     def make_voice(self, references, folder, voice_id=None):
@@ -95,22 +107,52 @@ class CustomCommandTeacher(Teacher):
     def describe(self, voice_file):
         return self.name
 
+    def _argv(self, values, references):
+        """One argv list: substitute each template token once, never re-parsing values as shell or placeholders."""
+        argv = []
+        for token in self.argv_template:
+            if token == "{reference}":
+                if references:
+                    argv.append(references[0])
+                elif argv and argv[-1].startswith("-"):
+                    argv.pop()
+                continue
+            if token == "{references}":
+                if references:
+                    argv.extend(references)
+                elif argv and argv[-1].startswith("-"):
+                    argv.pop()
+                continue
+            if not references and token.startswith("-") and "=" in token and ("{reference}" in token or "{references}" in token):
+                continue
+
+            def substitute(match):
+                key = match.group(1)
+                if key == "reference":
+                    return references[0] if references else ""
+                if key == "references":
+                    return " ".join(references)
+                return values[key]
+
+            argv.append(_PLACEHOLDER_RE.sub(substitute, token))
+        if not argv:
+            raise ValueError("teacher command template produced no executable")
+        return argv
+
     def speak_one(self, text, voice_file, output, seed=0, voice_id=None):
         descriptor = _read_descriptor(voice_file)
-        references = descriptor.get("references", [])
+        references = [str(reference) for reference in descriptor.get("references", [])]
         values = {
             "text": text, "output": str(Path(output).resolve()), "voice": str(Path(voice_file).resolve()),
             "voice_id": voice_id or descriptor.get("voice_id", ""), "seed": str(seed),
             "reference": references[0] if references else "", "references": " ".join(references),
         }
-        command = self.cmd
-        for key, value in values.items():
-            command = command.replace("{" + key + "}", shlex.quote(value) if key != "references" else " ".join(shlex.quote(r) for r in references))
+        argv = self._argv(values, references)
         env = {**os.environ, "CHIBI_TTS_LANGUAGE": "ko", "CHIBI_TTS_TEXT": text, "CHIBI_TTS_OUTPUT": values["output"],
                "CHIBI_TTS_VOICE": values["voice"], "CHIBI_TTS_VOICE_ID": values["voice_id"], "CHIBI_TTS_SEED": values["seed"],
                "CHIBI_TTS_REFERENCE": values["reference"], "CHIBI_TTS_REFERENCES": os.pathsep.join(references)}
         Path(output).parent.mkdir(parents=True, exist_ok=True)
-        result = subprocess.run(command, shell=True, env=env, capture_output=True, text=True)
+        result = subprocess.run(argv, shell=False, env=env, capture_output=True, text=True)
         if result.returncode != 0:
             raise RuntimeError(f"teacher command failed ({result.returncode}): {result.stderr.strip()[-1000:]}")
         if not Path(output).exists() or Path(output).stat().st_size == 0:
@@ -282,12 +324,27 @@ def _read_wave(path):
     return wave, int(rate)
 
 
+def _contained_clip_path(directory, filename, label):
+    """Resolve ``directory / filename`` and refuse anything that leaves ``directory``."""
+    base = Path(directory).resolve()
+    path = (base / filename).resolve()
+    if path.parent != base:
+        raise ValueError(f"{label} escapes its output directory {base}: {path}")
+    return path
+
+
+def _clip_digest(job_id, voice_id):
+    return hashlib.sha256(f"{job_id}\0{voice_id}".encode("utf-8")).hexdigest()[:24]
+
+
 def speak(jobs, voice_files, folder, teacher, log=print):
     """Speak ``jobs`` into ``folder``: wav24/, manifest.jsonl, one row per clip. Clips already in the manifest are kept."""
     import soundfile as sf
     folder = Path(folder)
-    (folder / "wav24").mkdir(parents=True, exist_ok=True)
-    (folder / "raw").mkdir(parents=True, exist_ok=True)
+    wav_dir = folder / "wav24"
+    raw_dir = folder / "raw"
+    wav_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
     manifest = folder / "manifest.jsonl"
     done = {json.loads(line)["id"] for line in manifest.read_text(encoding="utf-8").splitlines() if line.strip()} if manifest.exists() else set()
     jobs = [job for job in jobs if job["id"] not in done]
@@ -296,12 +353,14 @@ def speak(jobs, voice_files, folder, teacher, log=print):
     with manifest.open("a", encoding="utf-8") as stream:
         for number, job in enumerate(jobs, 1):
             voice_file = Path(voice_files[job["voice_id"]])
-            raw_output = folder / "raw" / f"{job['id']}.wav"
+            digest = _clip_digest(job["id"], job["voice_id"])
+            raw_output = _contained_clip_path(raw_dir, f"{digest}.raw.wav", "teacher raw output")
+            audio_output = _contained_clip_path(wav_dir, f"{digest}.wav", "teacher audio output")
             teacher.speak_one(job["text"], voice_file, raw_output, seed=job.get("seed", 0), voice_id=job["voice_id"])
             wave, rate = _read_wave(raw_output)
             audio = to_24k(wave, rate)
-            sf.write(folder / "wav24" / f"{job['id']}.wav", audio, 24000, subtype="PCM_16")
-            row = {**{k: v for k, v in job.items() if k != "voices"}, "audio": f"wav24/{job['id']}.wav",
+            sf.write(audio_output, audio, 24000, subtype="PCM_16")
+            row = {**{k: v for k, v in job.items() if k != "voices"}, "audio": f"wav24/{audio_output.name}",
                    "teacher_model": teacher.describe(voice_file), "seconds": round(len(audio) / 24000, 3), "stop": "complete"}
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
             stream.flush()

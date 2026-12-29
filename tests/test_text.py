@@ -55,6 +55,33 @@ def test_numbers_counters_units_and_symbols_are_expanded(source, expected):
     assert normalize(source) == expected
 
 
+@pytest.mark.parametrize("source, expected", [
+    ("2026.12.28", "이천이십육년 십이월 이십팔일"),
+    ("2026.12.29", "이천이십육년 십이월 이십구일"),
+    ("2026.06.10", "이천이십육년 유월 십일"),
+    ("2026.10.05", "이천이십육년 시월 오일"),
+    ("2026-06-15", "이천이십육년 유월 십오일"),
+    ("2026/10/03", "이천이십육년 시월 삼일"),
+    ("3.14", "삼점일사"),
+    ("1.2.3", "일점이점삼"),
+    ("v1.2.3", "브이일점이점삼"),
+    ("v2.0.1", "브이이점영점일"),
+    ("a.b.c", "에이.비.씨"),
+    ("192.168.0.1", "백구십이점백육십팔점영점일"),
+])
+def test_dates_and_multi_dot_numbers_are_spoken_in_full(source, expected):
+    normalized = normalize(source)
+    assert normalized == expected
+    assert not any(char.isdigit() for char in normalized)
+
+
+def test_dotted_date_day_reaches_layer1_and_changes_it():
+    symbols, _ = layer1("2026.12.28")
+    later, _ = layer1("2026.12.29")
+    assert symbols != later
+    assert layer1("2026.12.28") == layer1("이천이십육년 십이월 이십팔일")
+
+
 def test_pronounciation_applies_rules_across_words_with_punctuation():
     assert g2p("안녕하세요, 반갑습니다.") == "안녕하세요, 반갑씀니다."
     assert g2p("한국어를 공부해요.") == "한구거를 공부해요."

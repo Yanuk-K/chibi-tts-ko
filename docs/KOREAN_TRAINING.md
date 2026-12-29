@@ -241,9 +241,10 @@ on this computer/API and fine-tune locally on ROCm.
   `edge-tts` package (installed by setup) and `ffmpeg` on `PATH` for MP3 -> WAV.  Pick a
   voice with `EDGE_VOICE=ko-KR-SunHiNeural` or `ko-KR-InJoonNeural`.  This is a cloud
   baseline, not a clone of your speaker, and is subject to Microsoft's service terms.
-* `custom`: a command template run for each sentence.  Placeholders are `{text}`,
-  `{reference}` (the `REF_WAV`), `{output}` (write a WAV here) and `{seed}`.  The same
-  values are also exported as `CHIBI_TTS_TEXT`, `CHIBI_TTS_REFERENCE`,
+* `custom`: a command template run directly for each sentence (split once with `shlex.split`
+  and executed without a shell, so text is never re-parsed as shell syntax or placeholders).
+  Placeholders are `{text}`, `{reference}` (the `REF_WAV`), `{output}` (write a WAV here) and
+  `{seed}`.  The same values are also exported as `CHIBI_TTS_TEXT`, `CHIBI_TTS_REFERENCE`,
   `CHIBI_TTS_OUTPUT`, `CHIBI_TTS_SEED`, etc.  The command must write a readable audio
   file to `{output}` (24 kHz mono WAV is ideal; the pipeline resamples).
 
@@ -404,7 +405,7 @@ bash -n scripts/*.sh
 | Segfault in `libhsa-runtime64.so` on first GPU op | You are likely on a generic `torch+rocm` wheel without the gfx1151 device runtime. Rerun `scripts/setup_rocm_gfx1151.sh` so it installs `torch[device-gfx1151]==2.15.0+rocm10.2.0`, `torchvision[device-gfx1151]==0.29.2+rocm10.2.0`, `torchaudio==2.11.1+rocm10.2.0` from `https://stable.repo.amd.com/rocm/whl-next/` with dependencies enabled. |
 | `torchfcpe` segfault while loading bundled model | Load with `map_location="cpu"`, then `.to(device)`; never `map_location="cuda"` under ROCm on gfx1151. |
 | OOM / desktop stutter on gfx1151 | Unified memory is shared. Lower `BATCH_SIZE` and/or `BATCH_FRAMES`/`MICRO_BATCH_FRAMES`, keep `NUM_WORKERS=0`, leave `COMPILE` off for the baseline, close GPU-heavy apps, monitor `free -h`/`amd-smi`. |
-| `prepare dataset` / `add-voice` teacher fails | For `TEACHER=edge`, install `ffmpeg` on `PATH`; for `custom`, verify `TEACHER_CMD` writes `{output}` and quotes placeholders, and that `REF_WAV` exists. |
+| `prepare dataset` / `add-voice` teacher fails | For `TEACHER=edge`, install `ffmpeg` on `PATH`; for `custom`, verify `TEACHER_CMD` writes `{output}`, split it as shell-like argv with `shlex.split` (no shell runs it), and that `REF_WAV` exists. |
 | `add-voice` says base already has voice | Use a new `VOICE` name or a fresh `WORK_DIR`; rerunning the same `WORK_DIR` continues an existing run. |
 | Training state / validation mismatch | Keep the same imported annotations and voices; use `--init-from`/a new `RUN_DIR` rather than changing data under an existing run, and do not change recipe overrides on resume. |
 | Hugging Face download needs auth or fails | Both default datasets are public/ungated; check network/proxy, or use `--local-dir` for a local KSS copy. Ensure `huggingface-hub` and `pyarrow` are installed (`./scripts/setup_rocm_gfx1151.sh`). |

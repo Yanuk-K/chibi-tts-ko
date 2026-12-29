@@ -104,6 +104,70 @@ class CommandTeacherTests(unittest.TestCase):
         self.assertTrue(env["CHIBI_TTS_TEXT"] == "안녕하세요.")
         self.assertEqual(json.loads(Path(str(self.script) + ".args").read_text())[:2], ["안녕하세요.", str(output.resolve())])
 
+    def test_traversal_text_ids_stay_inside_the_teacher_output_folder(self):
+        absolute = str(self.root / "outside" / "evil")
+        jobs = teacher_jobs([
+            {"text_id": absolute, "text": "안녕하세요.", "split": "train"},
+            {"text_id": "../../escape", "text": "반갑습니다.", "split": "train"},
+        ], ["sunhi"])
+        folder = self.root / "teacher"
+        teacher = CustomCommandTeacher(self.cmd, name="custom")
+        voice = teacher.make_voice([], self.root / "voices" / "sunhi", voice_id="sunhi")
+        manifest = speak(jobs, {"sunhi": voice}, folder, teacher, log=lambda _: None)
+        rows = read_jsonl(manifest)
+        self.assertEqual([row["id"] for row in rows], [job["id"] for job in jobs])
+        self.assertEqual([row["text_id"] for row in rows], [absolute, "../../escape"])
+        self.assertEqual(len(list((folder / "wav24").glob("*.wav"))), 2)
+        self.assertEqual(len(list((folder / "raw").glob("*.raw.wav"))), 2)
+        for row in rows:
+            audio = Path(row["audio"])
+            self.assertFalse(audio.is_absolute())
+            self.assertNotIn("..", audio.parts)
+            resolved = (folder / audio).resolve()
+            self.assertTrue(resolved.is_file())
+            self.assertEqual(resolved.parent, (folder / "wav24").resolve())
+            self.assertTrue(resolved.is_relative_to(folder.resolve()))
+        self.assertFalse((self.root / "outside").exists())
+        self.assertFalse((self.root / "escape_sunhi.wav").exists())
+
+    def test_custom_command_never_uses_a_shell_and_substitutes_placeholders_once(self):
+        script = self.root / "argv_tts.py"
+        argv_path = self.root / "argv.json"
+        marker = self.root / "pwned.txt"
+        script.write_text(textwrap.dedent(f'''\
+            import json, sys
+            from pathlib import Path
+            import numpy as np, soundfile as sf
+            argv = sys.argv[1:]
+            Path({str(argv_path)!r}).write_text(json.dumps(argv, ensure_ascii=False))
+            output = Path(argv[argv.index("--output") + 1])
+            sf.write(output, np.zeros(2400, dtype=np.float32), 48000)
+        '''))
+        template = f"{sys.executable} {script} --text {{text}} --seed {{seed}} --output {{output}} --reference {{reference}}"
+        teacher = CustomCommandTeacher(template, name="custom")
+        voice = teacher.make_voice([], self.root / "voices" / "argv", voice_id="sunhi")
+        text = "$HOME $(touch " + str(marker) + ") `echo pwned` {seed} {output}"
+        output = self.root / "argv-out.wav"
+        teacher.speak_one(text, voice, output, seed=7, voice_id="sunhi")
+        argv = json.loads(argv_path.read_text(encoding="utf-8"))
+        self.assertEqual(argv, ["--text", text, "--seed", "7", "--output", str(output.resolve())])
+        self.assertIn("$HOME", argv[1])
+        self.assertIn("$(touch ", argv[1])
+        self.assertIn("`echo pwned`", argv[1])
+        self.assertIn("{seed}", argv[1])
+        self.assertIn("{output}", argv[1])
+        self.assertFalse(marker.exists())
+
+        reference = self.root / "reference $HOME (voice).wav"
+        referenced = teacher.make_voice([reference], self.root / "voices" / "referenced", voice_id="sunhi")
+        second = self.root / "argv-ref.wav"
+        teacher.speak_one("참조.", referenced, second, seed=9, voice_id="sunhi")
+        argv = json.loads(argv_path.read_text(encoding="utf-8"))
+        index = argv.index("--reference")
+        self.assertEqual(argv[index + 1], str(reference.resolve()))
+        self.assertEqual(argv[argv.index("--text") + 1], "참조.")
+        self.assertEqual(argv[argv.index("--seed") + 1], "9")
+
     def test_preset_teachers_require_a_command_argument(self):
         with self.assertRaisesRegex(ValueError, "--teacher-cmd"):
             create_teacher("qwen3-tts")

@@ -26,7 +26,10 @@ class ParserTests(unittest.TestCase):
                 "1/1/2.wav|원문 둘||extra\n", encoding="utf-8")
             rows = parse_kss(root / "transcript.v.1.4.txt")
             self.assertEqual([r["text"] for r in rows], ["정규화 하나", "원문 둘"])
-            self.assertEqual([r["id"] for r in rows], ["kss_1_1_1", "kss_1_1_2"])
+            self.assertEqual(len({r["id"] for r in rows}), 2)
+            self.assertTrue(rows[0]["id"].startswith("kss_1_1_1_"))
+            self.assertTrue(rows[1]["id"].startswith("kss_1_1_2_"))
+            self.assertTrue(all(len(r["id"].rsplit("_", 1)[1]) == 12 for r in rows))
             self.assertTrue(all(Path(r["audio"]).exists() for r in rows))
             self.assertEqual({r["speaker"] for r in rows}, {"kss"})
 
@@ -85,8 +88,70 @@ class SplitTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "two distinct texts"):
             split_by_text([{"id": "a", "text": "하나.", "speaker": "s"}, {"id": "b", "text": "하나.", "speaker": "s"}])
 
+    def test_split_groups_normalized_equivalents_and_rejects_a_single_group(self):
+        with self.assertRaisesRegex(ValueError, "two distinct texts"):
+            split_by_text([{"text": "3시"}, {"text": "세시"}])
+        rows = [{"id": str(index), "text": text, "speaker": "s"} for index, text in enumerate([
+            "3시", "세시", "안녕하세요.", "반갑습니다.", "오늘 날씨가 좋아요.", "학교에 가요.",
+        ])]
+        for seed in range(6):
+            split = split_by_text([dict(r) for r in rows], validation_ratio=0.34, seed=seed)
+            members = [r for r in split if r["text"] in ("3시", "세시")]
+            self.assertEqual(len(members), 2)
+            self.assertEqual({r["split"] for r in members}, {members[0]["split"]})
+            self.assertTrue({"train", "validation"} <= {r["split"] for r in split})
+
 
 class PreprocessTests(unittest.TestCase):
+    def test_ljspeech_raw_keys_that_sanitize_alike_do_not_overwrite_each_other(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            rate = 24000
+            time = np.arange(rate // 2) / rate
+            (root / "wavs" / "a").mkdir(parents=True)
+            sf.write(root / "wavs" / "a" / "b.wav", 0.1 * np.sin(2 * np.pi * 220 * time), rate)
+            sf.write(root / "wavs" / "a_b.wav", 0.2 * np.sin(2 * np.pi * 880 * time), rate)
+            metadata = root / "metadata.csv"
+            metadata.write_text("a/b|첫 번째 문장.\na_b|두 번째 문장.\n", encoding="utf-8")
+            rows = parse_ljspeech(metadata)
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(len({r["id"] for r in rows}), 2)
+            self.assertTrue(all(r["id"].startswith("ljspeech_a_b_") for r in rows))
+            rows[0]["split"], rows[1]["split"] = "train", "validation"
+            out = root / "out"
+            preprocess(rows, out, Config(voices=("ljspeech",)), log=lambda _: None)
+            manifests = {}
+            for split in ("train", "validation"):
+                parsed = [json.loads(line) for line in (out / f"manifest.{split}.jsonl").read_text().splitlines() if line.strip()]
+                self.assertEqual(len(parsed), 1)
+                manifests[split] = parsed[0]
+            written = list(manifests.values())
+            self.assertEqual(len({r["id"] for r in written}), 2)
+            self.assertEqual(len({r["audio"] for r in written}), 2)
+            by_id = {row["id"]: row for row in written}
+            for source, expected_hz in zip(rows, (220.0, 880.0)):
+                row = by_id[source["id"]]
+                path = out / row["audio"]
+                self.assertTrue(path.is_file())
+                wave, sample_rate = sf.read(path)
+                frequencies = np.fft.rfftfreq(len(wave), 1.0 / sample_rate)
+                peak = float(frequencies[int(np.argmax(np.abs(np.fft.rfft(wave))))])
+                self.assertAlmostEqual(peak, expected_hz, delta=20.0)
+
+    def test_duplicate_clip_ids_are_rejected_before_writing_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.wav"
+            sf.write(source, 0.1 * np.zeros(2400), 24000)
+            rows = [
+                {"id": "same", "text": "하나.", "speaker": "s", "split": "train", "audio": str(source)},
+                {"id": "same", "text": "둘.", "speaker": "s", "split": "train", "audio": str(source)},
+            ]
+            out = root / "duplicate"
+            with self.assertRaisesRegex(ValueError, "duplicate clip id"):
+                preprocess(rows, out, Config(voices=("s",)), log=lambda _: None)
+            self.assertFalse(out.exists())
+
     def test_preprocess_resamples_mono_trims_and_normalizes_loudness(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
