@@ -15,42 +15,54 @@ The files in this recipe are:
 | `docs/KOREAN_TRAINING.md` | This guide |
 | `tests/test_scripts_ko.py` | Unit tests for conversion, path safety, dry-run, shell syntax and CI YAML |
 
-## 1. What was verified on this host
+## 1. Target host and official ROCm 10.2.0 gfx1151 wheels
 
-Read-only probe of the target laptop, then a real wheel test in a fresh `uv` virtual
-environment (Python 3.12.11, `uv` 0.8.4):
+Read-only inspection of this host (Python 3.12.11, `uv` 0.8.4):
 
 | Check | Observed value |
 | --- | --- |
 | CPU / GPU | `AMD RYZEN AI MAX+ PRO 395 w/ Radeon 8060S` |
 | GPU marketing name / arch | `AMD Radeon 8060S Graphics` / `gfx1151` (`amdgcn-amd-amdhsa--gfx1151`) |
-| Unified memory | `114688 MiB` (~112 GiB) reported by `torch.cuda.get_device_properties(0)` |
+| Unified memory | `114688 MiB` (~112 GiB shared CPU/GPU memory) |
 | OS / kernel | Ubuntu 26.04.1 LTS (Resolute Raccoon), Linux `7.0.0-56-generic`, x86_64 |
 | System ROCm packages | ROCm 10.2.0 (`/opt/rocm/core-10.2`, `amdrocm-*-10.2-gfx1151`), `/dev/kfd` and `/dev/dri/renderD128` present |
 | `rocminfo` | Runtime 1.21, HSA agent `gfx1151`, GPU listed under `HSA Agents` |
-| Working PyTorch wheel | `torch[device-gfx1151]==2.15.0+rocm10.2.0` and `torchaudio==2.11.1+rocm10.2.0` from `https://stable.repo.amd.com/rocm/whl-next/` |
-| Python / torch reports | `Python 3.12.11`, `torch 2.15.0+rocm10.2.0`, `torch.version.hip=7.17.26434` |
-| Device API | `torch.cuda.is_available() == True`, `get_device_name(0) == 'AMD Radeon 8060S Graphics'`, `gcnArchName == 'gfx1151'`, `is_bf16_supported() == True` |
-| Real compute check | 4-element GPU allocation, `torch.cuda.synchronize()`, `512x512` bf16 matmul on `cuda` all succeeded |
+| Official PyTorch wheel index | `https://stable.repo.amd.com/rocm/whl-next/` has cp311/cp312 `torch-2.15.0+rocm10.2.0`, `torchvision-0.29.2+rocm10.2.0`, `torchaudio-2.11.1+rocm10.2.0` plus `amd-torch-device-gfx1151` / `amd-torchvision-device-gfx1151` 10.2.0 wheels |
+| Setup health check | prints `torch.cuda.is_available()`, `torch.cuda.get_device_name(0)`, `gcnArchName`, `total_memory`, bf16 support, unified memory and `torchfcpe` CPU `map_location` status |
 
-Notes that drove the script choices:
+The exact official AMD install command for Ryzen AI MAX+ PRO 395 / Radeon 8060S
+(`gfx1151`) is:
+
+```sh
+python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ \
+  "torch[device-gfx1151]==2.15.0+rocm10.2.0" \
+  "torchvision[device-gfx1151]==0.29.2+rocm10.2.0" \
+  "torchaudio==2.11.1+rocm10.2.0"
+```
+
+`setup_rocm_gfx1151.sh` installs these exact specs with `uv pip` into `.venv`.  The
+`[device-gfx1151]` extras pull `amd-torch-device-gfx1151` and
+`amd-torchvision-device-gfx1151`, which carry the gfx1151 ROCm 10.2.0 device runtime and
+kernels.  Do not substitute generic `torch+rocm` wheels from
+`https://download.pytorch.org/whl/rocm*`, and do not strip the extras or use `--no-deps`:
+those generic wheels lack this device runtime and have segfaulted Python/`libhsa-runtime64`
+on this APU.
+
+Notes that drive the setup:
 
 * PyTorch exposes AMD ROCm through the CUDA API.  `--device rocm` is a `chibi-tts-ko`
   alias that resolves to PyTorch's `cuda` device; `torch.cuda.is_available()` is the ROCm
   check, and `torch.version.hip` must be non-null.
-* The official AMD multi-arch wheel `torch[device-gfx1151]==2.15.0+rocm10.2.0` from
-  `https://stable.repo.amd.com/rocm/whl-next/` pulls matching
-  `rocm[libraries,device-gfx1151]==10.2.0` kernels and works on this Ubuntu 26.04 + kernel
-  7.0 host without any `LD_PRELOAD` or environment workaround. Older PyTorch ROCm 7.0
-  wheels segfaulted inside their bundled HSA runtime on allocation; setup now defaults to
-  the verified official AMD 10.2.0 wheel. If you change `ROCM_INDEX` or `TORCH_VERSION`,
-  rerun the setup health check because `torch.cuda.is_available()` alone does not prove
-  kernels execute.
-* `torchfcpe` loads its bundled `fcpe_c_v001.pt`; `chibi-tts-ko` loads it on CPU with
-  `map_location="cpu"` and then moves the model with `.to(device)`, which is safe across
-  ROCm and CPU. The setup health check verifies that CPU load path.
-* `/opt/rocm` is the system ROCm 10.2 stack and the wheel uses matching ROCm 10.2.0
-  libraries, so do not set `LD_LIBRARY_PATH` to mix incompatible runtime versions.
+* `torchfcpe` loads its bundled `fcpe_c_v001.pt` with `torch.load(..., map_location=device)`.
+  On ROCm / `gfx1151`, `map_location="cuda"` during `torch.load` can segfault.  Load the
+  checkpoint on CPU first (`map_location="cpu"`) and then move the model with
+  `.to(device)`; `chibi-tts-ko`'s audio code does this, and the setup health check verifies
+  the safe CPU load path.
+* `/opt/rocm` is the system ROCm 10.2.0 stack.  The official wheels install their own
+  ROCm 10.2.0 runtime packages inside `.venv`; do not set `LD_LIBRARY_PATH` to mix them
+  with another ROCm installation.
+* Do not run ROCm/HIP GPU probes in CI or unit tests.  `tests/test_scripts_ko.py` runs
+  offline with CPU Python only; use the official gfx1151 environment on the host.
 
 ## 2. Setup
 
@@ -61,17 +73,21 @@ Notes that drove the script choices:
 The script is idempotent.  It:
 
 1. Prints host/GPU/driver diagnostics, creates or reuses `.venv` with Python 3.12 via `uv`,
-2. installs `torch[device-gfx1151]==2.15.0+rocm10.2.0` + `torchaudio==2.11.1+rocm10.2.0`
-   from `https://stable.repo.amd.com/rocm/whl-next/` (with the matching `rocm` 10.2.0
-   libraries) without letting PyPI replace them with CPU/CUDA wheels,
-3. installs runtime, data and training dependencies (`librosa`, `torchfcpe`, `transformers`,
-   `huggingface-hub`, `pyarrow`, `edge-tts`, `pytest`, `pyyaml`, `onnx`, `onnxruntime==1.22.0`,
-   ...) and the package itself editable (`--no-deps -e .`),
-4. runs a real GPU health check: `is_available`, device name/arch/memory, bf16 support,
-   kernel launch, bf16 matmul and the `torchfcpe` CPU `map_location` check.
+2. installs the official AMD gfx1151 wheels with the exact index/specs above
+   (`torch[device-gfx1151]==2.15.0+rocm10.2.0`,
+   `torchvision[device-gfx1151]==0.29.2+rocm10.2.0`, `torchaudio==2.11.1+rocm10.2.0`)
+   with dependency resolution enabled, so the device runtime/kernels are installed and
+   PyPI cannot replace them with CPU/CUDA wheels,
+3. installs data and training dependencies (`librosa`, `torchfcpe`, `transformers`,
+   `huggingface-hub`, `pyarrow`, `edge-tts`, `pytest`, `pyyaml`, ...) and the package
+   itself editable (`--no-deps -e .`),
+4. runs the health diagnostics: `is_available`, device name/arch/memory, bf16 support,
+   a small kernel/bf16 check, and the `torchfcpe` CPU `map_location` check.
 
-Overrides: `VENV`, `PYTHON_VERSION`, `TORCH_VERSION`, `TORCHAUDIO_VERSION`, `ROCM_INDEX`, `ROCM_ROOT`, and
-`SKIP_GPU_CHECK=1` for install-only CI/debugging.  A sanity check without retraining:
+Overrides: `VENV`, `PYTHON_VERSION`, `TORCH_VERSION`, `TORCHVISION_VERSION`,
+`TORCHAUDIO_VERSION`, `ROCM_BUILD`, `ROCM_INDEX`, `ROCM_ROOT`, and `SKIP_GPU_CHECK=1`
+for install-only debugging/CI.  A sanity check without retraining (run only inside the
+official gfx1151 environment):
 
 ```sh
 .venv/bin/python - <<'PY'
@@ -254,7 +270,7 @@ step still checks that each clip says its text.
 `MODE=prepare` (default):
 
 ```sh
-# Edge-TTS Korean baseline corpus (3,600 sentences from src/chibi_tts/corpus/texts.jsonl)
+# Edge-TTS Korean baseline corpus (380 sentences from src/chibi_tts/corpus/texts.jsonl)
 MODE=prepare TEACHER=edge EDGE_VOICE=ko-KR-SunHiNeural \
   OUT_DIR=runs/teacher-edge STEPS=2000 ./scripts/train_teacher_rocm.sh
 
@@ -385,8 +401,8 @@ bash -n scripts/*.sh
 | Symptom | Fix |
 | --- | --- |
 | `torch.version.hip is None` or `torch.cuda.is_available() == False` | Rerun `scripts/setup_rocm_gfx1151.sh`; make sure the ROCm index was used and do not `uv sync` over the ROCm torch with a CPU wheel. Check `/dev/kfd` and group membership (`video`, `render`). |
-| Segfault in `libhsa-runtime64.so` on first GPU op | You are on an older ROCm 7 wheel; use the default official AMD `rocm10.2.0` / `torch[device-gfx1151]==2.15.0` setup and re-run the health test. |
-| `torchfcpe` segfault while loading bundled model | Load with `map_location="cpu"`, then `.to(device)`; never `map_location="cuda"` under ROCm 7 on gfx1151. |
+| Segfault in `libhsa-runtime64.so` on first GPU op | You are likely on a generic `torch+rocm` wheel without the gfx1151 device runtime. Rerun `scripts/setup_rocm_gfx1151.sh` so it installs `torch[device-gfx1151]==2.15.0+rocm10.2.0`, `torchvision[device-gfx1151]==0.29.2+rocm10.2.0`, `torchaudio==2.11.1+rocm10.2.0` from `https://stable.repo.amd.com/rocm/whl-next/` with dependencies enabled. |
+| `torchfcpe` segfault while loading bundled model | Load with `map_location="cpu"`, then `.to(device)`; never `map_location="cuda"` under ROCm on gfx1151. |
 | OOM / desktop stutter on gfx1151 | Unified memory is shared. Lower `BATCH_SIZE` and/or `BATCH_FRAMES`/`MICRO_BATCH_FRAMES`, keep `NUM_WORKERS=0`, leave `COMPILE` off for the baseline, close GPU-heavy apps, monitor `free -h`/`amd-smi`. |
 | `prepare dataset` / `add-voice` teacher fails | For `TEACHER=edge`, install `ffmpeg` on `PATH`; for `custom`, verify `TEACHER_CMD` writes `{output}` and quotes placeholders, and that `REF_WAV` exists. |
 | `add-voice` says base already has voice | Use a new `VOICE` name or a fresh `WORK_DIR`; rerunning the same `WORK_DIR` continues an existing run. |

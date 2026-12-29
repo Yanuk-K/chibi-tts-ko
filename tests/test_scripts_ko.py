@@ -355,8 +355,22 @@ def test_script_help_and_required_env_contracts():
                   "BATCH_SIZE", "PRECISION", "speak"):
         assert token in teacher_script, token
     setup_script = (SCRIPTS / "setup_rocm_gfx1151.sh").read_text(encoding="utf-8")
-    for token in ("torch.cuda.is_available()", "get_device_name(0)", "torchfcpe", "map_location", "rocm10.2.0", "stable.repo.amd.com"):
+    for token in ("https://stable.repo.amd.com/rocm/whl-next/", "torch[device-gfx1151]==",
+                  "torchvision[device-gfx1151]==", "torchaudio==", "2.15.0", "0.29.2", "2.11.1", "10.2.0",
+                  "torch.cuda.is_available()", "get_device_name(0)", "torchfcpe", "map_location"):
         assert token in setup_script, token
+    assert "download.pytorch.org/whl/rocm" not in setup_script
+    assert "amd-torch-device-gfx1151" in setup_script
+
+
+def test_docs_recommend_official_amd_rocm10_2_gfx1151_wheels():
+    docs = (ROOT / "docs" / "KOREAN_TRAINING.md").read_text(encoding="utf-8")
+    for token in ("https://stable.repo.amd.com/rocm/whl-next/",
+                  "torch[device-gfx1151]==2.15.0+rocm10.2.0",
+                  "torchvision[device-gfx1151]==0.29.2+rocm10.2.0",
+                  "torchaudio==2.11.1+rocm10.2.0",
+                  "amd-torch-device-gfx1151", "amd-torchvision-device-gfx1151"):
+        assert token in docs, token
 
 
 def test_ci_workflow_yaml_is_valid_and_runs_required_checks():
