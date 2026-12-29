@@ -38,6 +38,9 @@ _DOUBLE_SPLIT = {"ㄳ": ("ㄱ", "ㅅ"), "ㄵ": ("ㄴ", "ㅈ"), "ㄺ": ("ㄹ", "�
 _DOUBLE_REDUCE = {"ㄳ": "ㄱ", "ㄵ": "ㄴ", "ㄶ": "ㄴ", "ㄺ": "ㄱ", "ㄻ": "ㅁ", "ㄼ": "ㄹ", "ㄽ": "ㄹ",
                   "ㄾ": "ㄹ", "ㄿ": "ㅂ", "ㅀ": "ㄹ", "ㅄ": "ㅂ"}
 _ASPIRATE = {"ㄱ": "ㅋ", "ㄷ": "ㅌ", "ㅂ": "ㅍ", "ㅈ": "ㅊ"}
+_CODA_ASPIRATE = {"ㄱ": "ㅋ", "ㄷ": "ㅌ", "ㅂ": "ㅍ", "ㅈ": "ㅊ", "ㅅ": "ㅌ", "ㅆ": "ㅌ"}
+_LG_VERB_STEMS = frozenset(("읽", "맑", "밝", "늙", "긁", "얽", "굵"))
+_LG_L_WORDS = ("닭고기", "닭갈비", "닭강정", "닭곰탕")
 _TENSE = {"ㄱ": "ㄲ", "ㄷ": "ㄸ", "ㅂ": "ㅃ", "ㅅ": "ㅆ", "ㅈ": "ㅉ"}
 _NEUTRALIZE = {"ㄱ": "ㄱ", "ㄲ": "ㄱ", "ㅋ": "ㄱ", "ㄴ": "ㄴ",
                "ㄷ": "ㄷ", "ㅅ": "ㄷ", "ㅆ": "ㄷ", "ㅈ": "ㄷ", "ㅊ": "ㄷ", "ㅌ": "ㄷ", "ㅎ": "ㄷ",
@@ -45,7 +48,7 @@ _NEUTRALIZE = {"ㄱ": "ㄱ", "ㄲ": "ㄱ", "ㅋ": "ㄱ", "ㄴ": "ㄴ",
 _NASAL = {"ㄱ": "ㅇ", "ㄷ": "ㄴ", "ㅂ": "ㅁ"}
 
 
-def _pronounce_syllables(syllables):
+def _pronounce_syllables(syllables, word=None):
     """Apply the Korean phonological rules to a list of ``[onset, vowel, coda]`` syllables in place."""
     n = len(syllables)
 
@@ -77,8 +80,8 @@ def _pronounce_syllables(syllables):
                 syllables[i][2] = keep
         elif onset == "ㅎ" and coda:
             first, last = (coda[0], coda[1]) if len(coda) == 2 else (None, coda)
-            if last in _ASPIRATE:
-                syllables[i][2], syllables[i + 1][0] = first, _ASPIRATE[last]
+            if last in _CODA_ASPIRATE:
+                syllables[i][2], syllables[i + 1][0] = first, _CODA_ASPIRATE[last]
             elif last == "ㅎ":
                 syllables[i][2], syllables[i + 1][0] = None, "ㅎ"
         elif coda == "ㅎ" and onset == "ㅎ":
@@ -99,7 +102,13 @@ def _pronounce_syllables(syllables):
                 syllables[i][2], syllables[i + 1][0] = first, second
         else:
             if coda == "ㄺ" and onset == "ㄱ":
-                reduced, tense = "ㄹ", True
+                stem = word[i] if word is not None and i < len(word) else compose(*syllables[i])
+                if stem in _LG_VERB_STEMS or (word is not None and word.startswith(_LG_L_WORDS)):
+                    reduced, tense = "ㄹ", True
+                else:
+                    reduced, tense = "ㄱ", True
+            elif coda == "ㄼ" and word is not None and word.startswith("밟"):
+                reduced, tense = "ㅂ", True
             else:
                 reduced, tense = _DOUBLE_REDUCE[coda], True
             syllables[i][2] = reduced
@@ -132,6 +141,8 @@ def _pronounce_syllables(syllables):
                 syllables[i][2], syllables[i + 1][0] = "ㄹ", "ㄹ"
             else:
                 syllables[i][2], syllables[i + 1][0] = _NASAL[coda], "ㄴ"
+        elif coda in ("ㅇ", "ㅁ") and onset == "ㄹ":
+            syllables[i + 1][0] = "ㄴ"
 
     # 8. Liquidization: ㄴ+ㄹ -> ㄹ+ㄹ and ㄹ+ㄴ -> ㄹ+ㄹ.
     for i in range(n - 1):
@@ -146,7 +157,7 @@ def _pronounce_syllables(syllables):
 def pronounce_word(word):
     """Surface pronunciation of one Hangul word (no spaces or punctuation)."""
     syllables = [list(decompose(char)) for char in word]
-    _pronounce_syllables(syllables)
+    _pronounce_syllables(syllables, word)
     return "".join(compose(*syllable) for syllable in syllables)
 
 
@@ -255,7 +266,9 @@ def _expand_number(match):
     if key is None:
         return _decimal_korean(number) + space + suffix
     rest = suffix[len(key):]
-    if "." in number:
+    if key == "월" and "." not in number and int(number) in (6, 10):
+        reading = "유" if int(number) == 6 else "시"
+    elif "." in number:
         reading = _decimal_korean(number)
     elif key in _NATIVE_COUNTERS:
         value = int(number)

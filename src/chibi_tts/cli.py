@@ -9,6 +9,7 @@ COMMANDS = {
     "checkpoint": ("chibi_tts.train", "checkpoint_main", "write the checkpoint folder of a training state"),
     "evaluate": ("chibi_tts.evaluate", "main", "compare a model's Korean speech with its teacher's"),
     "add-voice": ("chibi_tts.voice", "main", "add a Korean voice to a trained model from a recording"),
+    "export-onnx": ("chibi_tts.export_cli", "main", "export a checkpoint or training state to ONNX Runtime"),
 }
 PREPARE = {"dataset": "chibi_tts.prepare.dataset", "import-dataset": "chibi_tts.prepare.import_dataset"}
 
